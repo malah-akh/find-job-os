@@ -1,0 +1,9 @@
+{
+  "name": "Job Tracker",
+  "repository": "https://github.com/Muatasim-Aswad/job-tracker",
+  "revision": "0bb5e6df94eba615345039d717fc39bebc5a084e",
+  "license": "MIT",
+  "checked_on": "2026-09-22",
+  "source_modifications": false,
+  "alternative_evaluated": "JobOps: https://github.com/DaKheera47/job-ops; broader integrated AI search but more setup and commercial license restrictions"
+}

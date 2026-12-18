@@ -1,0 +1,1799 @@
+diff --git a/apps/api/app/main.py b/apps/api/app/main.py
+index 0481714..95a98f3 100644
+--- a/apps/api/app/main.py
++++ b/apps/api/app/main.py
+@@ -1,20 +1,33 @@
+ """FastAPI app: wires the feature routers, initializes the schema on startup,
+ and (once the Turso env vars are set) opens the libSQL embedded replica."""
+ 
++import fcntl
++import hashlib
++import json
+ import logging
++import os
++import re
++import shutil
++import subprocess
++import tempfile
++import uuid
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
++from datetime import UTC, datetime
++from pathlib import Path
++from typing import Literal
+ 
+-from fastapi import APIRouter, Depends, FastAPI, Request
++from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+ from fastapi.middleware.cors import CORSMiddleware
+ from fastapi.middleware.trustedhost import TrustedHostMiddleware
+-from fastapi.responses import JSONResponse
++from fastapi.responses import FileResponse, JSONResponse, Response
+ from fastapi.staticfiles import StaticFiles
++from pydantic import BaseModel
+ 
+ from app.blocked.router import router as blocked_router
+ from app.core.config import get_settings
+-from app.core.db import Database, connect, init_schema
+-from app.core.deps import require_api_key
++from app.core.db import Conn, Database, connect, init_schema
++from app.core.deps import get_conn, require_api_key
+ from app.core.errors import NotFoundError, ValidationError
+ from app.core.lifecycle import ServerLock, private_creation_mask, protect_new_database
+ from app.core.paths import settings_paths
+@@ -23,6 +36,7 @@ from app.core.version import PRODUCT_VERSION
+ from app.documents.router import router as documents_router
+ from app.events.router import router as events_router
+ from app.jobs.router import router as jobs_router
++from app.jobs.service import JobService
+ from app.listings.router import router as listings_router
+ from app.meta.router import router as meta_router
+ from app.search_log.router import router as search_log_router
+@@ -131,6 +145,612 @@ async def health() -> dict[str, str]:
+     return {"status": "ok", "version": PRODUCT_VERSION}
+ 
+ 
++BOT_QUEUE = Path("05_tracker/agent-data/bot-requests.jsonl")
++BOT_QUEUE_LOCK = Path("05_tracker/agent-data/bot-requests.lock")
++ALLOWED_ORIGINS = (None, "http://127.0.0.1:3456", "http://localhost:3456")
++Requester = Literal["dashboard", "telegram"]
++
++
++class RunJobSearchRequest(BaseModel):
++    requested_by: Requester = "dashboard"
++
++
++class ApplyJobRequest(BaseModel):
++    job_id: str
++    document_id: int | None = None
++    requested_by: Requester = "dashboard"
++
++
++class PrepareCvRequest(BaseModel):
++    job_id: str
++    requested_by: Requester = "dashboard"
++
++
++def _check_origin(request: Request) -> None:
++    if request.headers.get("origin") not in ALLOWED_ORIGINS:
++        raise HTTPException(status_code=403, detail="Invalid origin")
++
++
++def _workspace() -> Path:
++    root = os.environ.get("FIND_JOB_OS_ROOT")
++    if not root:
++        raise HTTPException(
++            status_code=503,
++            detail="FIND_JOB_OS_ROOT is not set; start the dashboard with tools/dashboard.py",
++        )
++    return Path(root).resolve()
++
++
++def _handoff() -> str:
++    """Where dashboard requests go: `codex` (queue in the linked Codex task) or `bots`
++    (append to the workspace's bot request queue). tools/dashboard.py resolves this
++    into FIND_JOB_OS_HANDOFF; without it, Codex is used only when CODEX_BIN works."""
++    mode = os.environ.get("FIND_JOB_OS_HANDOFF", "").strip().lower()
++    if mode in ("codex", "bots"):
++        return mode
++    codex = os.environ.get("CODEX_BIN", "").strip()
++    if codex and (os.access(codex, os.X_OK) or shutil.which(codex)):
++        return "codex"
++    return "bots"
++
++
++def _primary_url(job: object) -> str | None:
++    listings = getattr(job, "listings", None) or []
++    return next(
++        (item.url for item in listings if item.url and item.url.startswith("https://")), None
++    )
++
++
++def _read_bot_requests(queue: Path) -> list[dict[str, object]]:
++    if not queue.is_file():
++        return []
++    records: list[dict[str, object]] = []
++    for line in queue.read_text(encoding="utf-8").splitlines():
++        try:
++            item = json.loads(line)
++        except ValueError:
++            continue
++        if isinstance(item, dict):
++            records.append(item)
++    return records
++
++
++def _queue_for_bots(
++    workspace: Path,
++    action: str,
++    requested_by: str,
++    job: object | None = None,
++    cv: dict[str, object] | None = None,
++    instructions: str = "",
++    message: str = "Queued for your bots",
++) -> JSONResponse:
++    """Append one pending request for the bots. Nothing here contacts an employer.
++
++    Appends and the CLI's rewrites (tools/bot_requests.py) both hold an exclusive
++    flock on the sibling lock file, so a rewrite can never drop a concurrent append.
++    """
++    queue, lock_path = workspace / BOT_QUEUE, workspace / BOT_QUEUE_LOCK
++    queue.parent.mkdir(parents=True, exist_ok=True)
++    job_id = getattr(job, "id", None)
++    record: dict[str, object] = {
++        "id": str(uuid.uuid4()),
++        "created_at": datetime.now(UTC).isoformat(),
++        "action": action,
++        "job_id": job_id,
++        "job_title": getattr(job, "title", None),
++        "job_company": getattr(job, "company", None),
++        "job_url": _primary_url(job) if job is not None else None,
++        "requested_by": requested_by,
++        "status": "pending",
++        "instructions": instructions,
++    }
++    if action == "apply":
++        cv = cv or {}
++        record.update(
++            {
++                "cv_document_id": cv.get("document_id"),
++                "cv_path": cv.get("path"),
++                "cv_sha256": cv.get("sha256"),
++            }
++        )
++    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
++    with open(lock_path, "a") as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        if action == "apply":
++            open_requests = [
++                item
++                for item in _read_bot_requests(queue)
++                if item.get("action") == "apply"
++                and item.get("job_id") == job_id
++                and item.get("status") in ("pending", "claimed")
++            ]
++            if open_requests:
++                raise HTTPException(
++                    status_code=409,
++                    detail=f"An application request for this job is already "
++                    f"{open_requests[-1].get('status')} by your bots "
++                    f"(request {open_requests[-1].get('id')})",
++                )
++        fd = os.open(queue, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
++        try:
++            os.write(fd, line)
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++    logger.info("Queued %s request %s for bots", action, record["id"])
++    return JSONResponse(
++        status_code=202,
++        content={
++            "status": "queued",
++            "handoff": "bots",
++            "request_id": record["id"],
++            "message": message,
++        },
++    )
++
++
++def _queue_in_codex(workspace: Path, prompt: str, failure: str) -> dict[str, str] | None:
++    """Queue `prompt` in the linked Codex task. Returns None when the Codex CLI cannot
++    be executed at all (nothing was sent), so the caller can hand off to the bots."""
++    target = workspace / "05_tracker/agent-data/codex-thread-id"
++    if not target.is_file() or not target.read_text().strip():
++        raise HTTPException(
++            status_code=503,
++            detail="No Codex task is connected. Start the dashboard from a Codex task in this workspace.",
++        )
++    command = [
++        os.environ.get("CODEX_BIN", "codex"),
++        "queue",
++        "--thread",
++        target.read_text().strip(),
++        "--message",
++        prompt,
++    ]
++    try:
++        subprocess.run(
++            command, cwd=workspace, check=True, capture_output=True, text=True, timeout=15
++        )
++    except OSError as exc:
++        logger.warning("Codex CLI unavailable (%s); handing off to bots", exc)
++        return None
++    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
++        logger.error("%s: %s", failure, exc)
++        raise HTTPException(status_code=503, detail=failure) from exc
++    return {"status": "queued", "handoff": "codex"}
++
++
++@app.post("/job-search/run", include_in_schema=False, response_model=None)
++async def run_job_search(
++    request: Request, body: RunJobSearchRequest | None = None
++) -> dict[str, str] | JSONResponse:
++    """Queue the workspace's job-search workflow for Codex or the bots."""
++    _check_origin(request)
++    body = body or RunJobSearchRequest()
++    workspace = _workspace()
++    instructions = (
++        "Run the find-job-os job search now. Follow agent/WORKFLOW.md and current preferences. "
++        "Report new strong matches and prepared applications."
++    )
++    if _handoff() == "codex":
++        queued = _queue_in_codex(
++            workspace,
++            instructions.replace("prepared applications.", "prepared applications here."),
++            "Could not queue the search in Codex. Open the task and request a search there.",
++        )
++        if queued:
++            return {**queued, "message": "Job search requested in Codex"}
++    return _queue_for_bots(
++        workspace,
++        "find_jobs",
++        body.requested_by,
++        instructions=instructions,
++        message="Job search queued for your bots.",
++    )
++
++
++# External programs used by document previews. Like tools/binaries.py, each honours
++# an explicit `<NAME>_BIN`, then PATH, then common install folders, so the preview
++# also works when the server was launched with a minimal PATH.
++_CODEX_RUNTIME_BIN = Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/bin"
++PREVIEW_PROGRAMS: dict[str, tuple[str, tuple[Path, ...]]] = {
++    "pdfinfo": (
++        "PDFINFO_BIN",
++        (
++            Path("/opt/homebrew/bin/pdfinfo"),
++            Path("/usr/local/bin/pdfinfo"),
++            _CODEX_RUNTIME_BIN / "override/pdfinfo",
++        ),
++    ),
++    "pdftoppm": (
++        "PDFTOPPM_BIN",
++        (
++            Path("/opt/homebrew/bin/pdftoppm"),
++            Path("/usr/local/bin/pdftoppm"),
++            _CODEX_RUNTIME_BIN / "override/pdftoppm",
++        ),
++    ),
++    "textutil": ("TEXTUTIL_BIN", (Path("/usr/bin/textutil"),)),
++    "soffice": (
++        "SOFFICE_BIN",
++        (
++            Path("/opt/homebrew/bin/soffice"),
++            Path("/usr/local/bin/soffice"),
++            Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
++        ),
++    ),
++}
++PREVIEW_SUFFIXES = (".pdf", ".docx")
++DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
++# The converted DOCX is shown in a sandboxed iframe; the policy also applies when the
++# page is opened directly: no scripts, forms, plugins or network loads, inline styles
++# and embedded (data:) images only.
++HTML_PREVIEW_CSP = (
++    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; "
++    "base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox"
++)
++_HTML_PREVIEW_STYLE = b"""<meta name="color-scheme" content="light">
++<style>
++html { background: #eef0f3; }
++body {
++  box-sizing: border-box; max-width: 816px; min-height: 100vh; margin: 24px auto;
++  padding: 56px 64px; background: #fff; color: #111;
++  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
++  font: 11pt/1.45 -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif;
++  overflow-wrap: anywhere;
++}
++img { max-width: 100%; height: auto; }
++table { max-width: 100%; border-collapse: collapse; }
++a { color: #1d4ed8; }
++@media (max-width: 700px) { body { margin: 0; padding: 24px 20px; box-shadow: none; } }
++</style>
++"""
++
++
++def _preview_program(name: str) -> str | None:
++    """Absolute path of a preview helper program, or None when it is not installed."""
++    variable, fallbacks = PREVIEW_PROGRAMS[name]
++    configured = os.environ.get(variable, "").strip()
++    if configured:
++        candidate = os.path.expanduser(configured)
++        located = candidate if os.path.isabs(candidate) else shutil.which(candidate)
++        if not located or not os.path.isfile(located) or not os.access(located, os.X_OK):
++            raise HTTPException(
++                status_code=503, detail=f"{variable}={configured} is not an executable file"
++            )
++        return located
++    found = shutil.which(name)
++    if found:
++        return found
++    return next((str(p) for p in fallbacks if p.is_file() and os.access(p, os.X_OK)), None)
++
++
++def _prepared_document(
++    job_id: str, document_id: int, conn: Conn, suffixes: tuple[str, ...] = PREVIEW_SUFFIXES
++) -> tuple[Path, str]:
++    """Resolve a prepared CV/cover letter whose recorded file still matches its fingerprint.
++
++    The recorded path must resolve (symlinks included) to a file inside the workspace's
++    outputs/ folder; anything else is reported as unavailable."""
++    job = JobService(conn).get_detail(job_id)
++    doc = next((item for item in job.documents if item.id == document_id), None)
++    if doc is None or doc.type not in ("cv", "cover_letter") or not doc.content:
++        raise HTTPException(status_code=404, detail="Prepared document not found")
++    fields = dict(line.split(": ", 1) for line in doc.content.splitlines() if ": " in line)
++    file_name = (fields.get("File") or "").strip()
++    expected = (fields.get("SHA256") or "").strip().lower()
++    if not file_name or not re.fullmatch(r"[0-9a-f]{64}", expected):
++        raise HTTPException(status_code=404, detail="No preview available for this document")
++    outputs = (_workspace() / "outputs").resolve()
++    recorded = Path(file_name)
++    path = recorded.resolve() if recorded.is_absolute() else None
++    if (
++        path is None
++        or not path.is_relative_to(outputs)
++        or path.suffix.lower() not in suffixes
++        or not path.is_file()
++    ):
++        raise HTTPException(
++            status_code=404, detail="Document file is unavailable in this workspace's outputs"
++        )
++    if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
++        raise HTTPException(status_code=409, detail="Document changed since preparation")
++    return path, expected
++
++
++def _prepared_pdf(job_id: str, document_id: int, conn: Conn) -> tuple[Path, str]:
++    return _prepared_document(job_id, document_id, conn, (".pdf",))
++
++
++def _preview_cache(document: Path) -> Path:
++    cache = document.parent / ".dashboard-preview"
++    cache.mkdir(exist_ok=True)
++    return cache
++
++
++def _convert_docx_to_html(docx: Path) -> bytes:
++    """Convert with macOS textutil when available, else LibreOffice, else 503."""
++    textutil = _preview_program("textutil")
++    soffice = None if textutil else _preview_program("soffice")
++    if not textutil and not soffice:
++        raise HTTPException(
++            status_code=503,
++            detail="DOCX preview needs textutil (macOS) or LibreOffice; set TEXTUTIL_BIN or "
++            "SOFFICE_BIN if one is installed elsewhere. Download the original file instead.",
++        )
++    try:
++        if textutil:
++            result = subprocess.run(
++                [textutil, "-convert", "html", "-encoding", "UTF-8", "-stdout", str(docx)],
++                capture_output=True,
++                check=True,
++                timeout=30,
++                stdin=subprocess.DEVNULL,
++            )
++            html = result.stdout
++        else:
++            with tempfile.TemporaryDirectory(prefix="dashboard-docx-") as tmp:
++                out = Path(tmp) / "out"
++                subprocess.run(
++                    [
++                        str(soffice),
++                        f"-env:UserInstallation={(Path(tmp) / 'profile').as_uri()}",
++                        "--headless",
++                        "--norestore",
++                        "--convert-to",
++                        "html",
++                        "--outdir",
++                        str(out),
++                        str(docx),
++                    ],
++                    capture_output=True,
++                    check=True,
++                    timeout=120,
++                    stdin=subprocess.DEVNULL,
++                )
++                html = (out / (docx.stem + ".html")).read_bytes()
++    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
++        logger.warning("DOCX preview conversion failed for %s: %s", docx.name, exc)
++        raise HTTPException(
++            status_code=503, detail="Could not convert the DOCX for preview"
++        ) from exc
++    if not html.strip():
++        raise HTTPException(status_code=503, detail="The DOCX converter produced no output")
++    return html
++
++
++def _styled_preview(html: bytes) -> bytes:
++    """Add the readable white-page style, keeping the converter's own styles after it."""
++    match = re.search(rb"<head[^>]*>", html, re.IGNORECASE)
++    if match:
++        return html[: match.end()] + b"\n" + _HTML_PREVIEW_STYLE + html[match.end() :]
++    return b'<!DOCTYPE html>\n<meta charset="utf-8">\n' + _HTML_PREVIEW_STYLE + html
++
++
++@app.get("/job-search/documents/{job_id}/{document_id}/preview", include_in_schema=False)
++async def preview_prepared_document(
++    job_id: str, document_id: int, conn: Conn = Depends(get_conn)
++) -> FileResponse:
++    """The original prepared file: PDFs inline, DOCX as a download."""
++    path, _ = _prepared_document(job_id, document_id, conn)
++    is_pdf = path.suffix.lower() == ".pdf"
++    return FileResponse(
++        path,
++        media_type="application/pdf" if is_pdf else DOCX_MEDIA_TYPE,
++        filename=path.name,
++        content_disposition_type="inline" if is_pdf else "attachment",
++        headers={
++            "Cache-Control": "no-store",
++            "Content-Security-Policy": "frame-ancestors 'self'",
++            "X-Content-Type-Options": "nosniff",
++        },
++    )
++
++
++@app.get("/job-search/documents/{job_id}/{document_id}/html", include_in_schema=False)
++def prepared_document_html(
++    job_id: str, document_id: int, conn: Conn = Depends(get_conn)
++) -> Response:
++    """A DOCX rendered to static HTML for the dashboard's sandboxed preview frame.
++    Conversions are cached by the file's SHA-256 next to the PNG page cache."""
++    docx, expected = _prepared_document(job_id, document_id, conn, (".docx",))
++    cached = _preview_cache(docx) / f"{expected}.html"
++    if cached.is_file():
++        html = cached.read_bytes()
++    else:
++        html = _convert_docx_to_html(docx)
++        partial = cached.with_name(f".{expected}.{uuid.uuid4().hex}.tmp")
++        partial.write_bytes(html)
++        os.replace(partial, cached)
++    return Response(
++        content=_styled_preview(html),
++        media_type="text/html; charset=utf-8",
++        headers={
++            "Cache-Control": "no-store",
++            "Content-Security-Policy": HTML_PREVIEW_CSP,
++            "X-Content-Type-Options": "nosniff",
++            "Referrer-Policy": "no-referrer",
++        },
++    )
++
++
++@app.get("/job-search/documents/{job_id}/{document_id}/pages", include_in_schema=False)
++async def prepared_document_pages(
++    job_id: str, document_id: int, conn: Conn = Depends(get_conn)
++) -> dict[str, int]:
++    pdf, _ = _prepared_pdf(job_id, document_id, conn)
++    pdfinfo = _preview_program("pdfinfo")
++    if not pdfinfo:
++        raise HTTPException(
++            status_code=503, detail="PDF preview needs pdfinfo (poppler); set PDFINFO_BIN"
++        )
++    try:
++        result = subprocess.run(
++            [pdfinfo, str(pdf)], capture_output=True, text=True, check=True, timeout=10
++        )
++    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
++        raise HTTPException(status_code=503, detail="Could not inspect PDF pages") from exc
++    match = re.search(r"^Pages:\s*(\d+)$", result.stdout, re.MULTILINE)
++    if not match:
++        raise HTTPException(status_code=503, detail="Could not count PDF pages")
++    return {"pages": int(match.group(1))}
++
++
++@app.get("/job-search/documents/{job_id}/{document_id}/pages/{page}", include_in_schema=False)
++async def prepared_document_page(
++    job_id: str, document_id: int, page: int, conn: Conn = Depends(get_conn)
++) -> FileResponse:
++    pdf, expected = _prepared_pdf(job_id, document_id, conn)
++    if page < 1 or page > 30:
++        raise HTTPException(status_code=404, detail="Page unavailable")
++    image = _preview_cache(pdf) / f"{expected}-{page}.png"
++    if not image.is_file():
++        renderer = _preview_program("pdftoppm")
++        if not renderer:
++            raise HTTPException(
++                status_code=503, detail="PDF preview needs pdftoppm (poppler); set PDFTOPPM_BIN"
++            )
++        try:
++            subprocess.run(
++                [
++                    renderer,
++                    "-f",
++                    str(page),
++                    "-l",
++                    str(page),
++                    "-singlefile",
++                    "-scale-to",
++                    "1100",
++                    "-png",
++                    str(pdf),
++                    str(image.with_suffix("")),
++                ],
++                capture_output=True,
++                check=True,
++                timeout=20,
++            )
++        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
++            raise HTTPException(status_code=503, detail="Could not render PDF page") from exc
++    if not image.is_file():
++        raise HTTPException(status_code=404, detail="Page unavailable")
++    return FileResponse(
++        image, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"}
++    )
++
++
++@app.post("/job-search/prepare-cv", include_in_schema=False, response_model=None)
++async def prepare_cv(
++    request: Request, body: PrepareCvRequest, conn: Conn = Depends(get_conn)
++) -> dict[str, str] | JSONResponse:
++    """Queue CV and cover letter preparation for one tracked job without applying."""
++    _check_origin(request)
++    job = JobService(conn).get_detail(body.job_id)
++    if job.status not in ("new", "seen", "to_apply"):
++        raise HTTPException(status_code=409, detail="This job is not available for CV preparation")
++    if not _primary_url(job):
++        raise HTTPException(status_code=400, detail="This job needs a source URL")
++    workspace = _workspace()
++    instructions = (
++        f"The user clicked Tailor CV + cover letter for job {body.job_id} ({job.company}, {job.title}). "
++        "Follow agent/WORKFLOW.md. Verify the live posting and any duplicate first. Score the fit, "
++        "prepare or update the source-grounded application pack, tailored CV, and cover letter; "
++        "render and inspect both documents, then attach the verified CV and cover letter in Job "
++        "Tracker. Report the result and gaps. Do not submit an application from this request."
++    )
++    if _handoff() == "codex":
++        queued = _queue_in_codex(
++            workspace,
++            instructions.replace("Report the result and gaps.", "Report the result and gaps here."),
++            "Could not start CV preparation in Codex",
++        )
++        if queued:
++            return {**queued, "message": "CV and cover letter preparation requested in Codex"}
++    return _queue_for_bots(
++        workspace,
++        "prepare_cv",
++        body.requested_by,
++        job,
++        instructions=instructions,
++        message="CV and cover letter preparation queued for your bots.",
++    )
++
++
++@app.post("/job-search/apply", include_in_schema=False, response_model=None)
++async def apply_job(
++    request: Request, body: ApplyJobRequest, conn: Conn = Depends(get_conn)
++) -> dict[str, str] | JSONResponse:
++    """Queue one explicitly authorized application request for Codex or the bots.
++    This endpoint never submits anything itself."""
++    _check_origin(request)
++    job = JobService(conn).get_detail(body.job_id)
++    if job.status not in ("new", "seen", "to_apply"):
++        raise HTTPException(
++            status_code=409, detail="This job is not available for a new application request"
++        )
++    workspace = _workspace()
++    cv_instruction = (
++        "Prepare a truthful tailored CV, render and verify it, then use it for this application."
++    )
++    cv_record: dict[str, object] | None = None
++    if body.document_id is not None:
++        doc = next(
++            (item for item in job.documents if item.id == body.document_id and item.type == "cv"),
++            None,
++        )
++        if doc is None or not doc.content:
++            raise HTTPException(status_code=400, detail="Selected CV record is unavailable")
++        fields = dict(line.split(": ", 1) for line in doc.content.splitlines() if ": " in line)
++        file_name, expected = fields.get("File"), fields.get("SHA256")
++        allowed = workspace / "outputs/applications" / body.job_id
++        if not file_name or not expected or len(expected) != 64:
++            raise HTTPException(status_code=400, detail="CV record has no file and fingerprint")
++        cv = Path(file_name).resolve()
++        if cv.parent != allowed or cv.suffix.lower() not in (".pdf", ".docx") or not cv.is_file():
++            raise HTTPException(
++                status_code=400, detail="CV file is unavailable in this job's application pack"
++            )
++        if hashlib.sha256(cv.read_bytes()).hexdigest() != expected:
++            raise HTTPException(
++                status_code=409, detail="CV changed since preparation; attach the new version"
++            )
++        cv_instruction = f"Use the selected prepared CV: {cv} (SHA256 {expected})."
++        cv_record = {"document_id": doc.id, "path": str(cv), "sha256": expected}
++    if not _primary_url(job):
++        raise HTTPException(status_code=400, detail="This job needs a verified application URL")
++    instructions = (
++        f"The user clicked Apply with agent for job {body.job_id} ({job.company}, {job.title}). "
++        "This authorizes submission of this one job application. Read agent/WORKFLOW.md and the "
++        f"application pack. {cv_instruction} Verify the current posting, location eligibility, no "
++        "prior submission, exact form answers, and CV before proceeding. Complete the application "
++        "in the browser when all required answers are supported; if an answer is missing or the "
++        "destination is uncertain, stop and ask the user. Record Applied only after visible "
++        "submission confirmation, otherwise record the actual state. Do not submit any other job."
++    )
++    if _handoff() == "codex":
++        queued = _queue_in_codex(
++            workspace,
++            instructions,
++            "Could not start the application in Codex. Open this task and request it there.",
++        )
++        if queued:
++            return {
++                **queued,
++                "message": "Application requested in Codex; check the task for progress",
++            }
++    if body.requested_by == "telegram":
++        instructions = instructions.replace(
++            "The user clicked Apply with agent", "The user approved this application in Telegram"
++        )
++    return _queue_for_bots(
++        workspace,
++        "apply",
++        body.requested_by,
++        job,
++        cv=cv_record,
++        instructions=instructions,
++        message="Application request queued for your bots. Nothing has been submitted yet.",
++    )
++
++
+ # 404 is routine here — the deep-link `/listings/lookup` misses by design — so logging
+ # it would be noise. 400 and 500 are logged with request context.
+ @app.exception_handler(NotFoundError)
+diff --git a/apps/api/tests/test_find_job_os_actions.py b/apps/api/tests/test_find_job_os_actions.py
+new file mode 100644
+index 0000000..05a23e4
+--- /dev/null
++++ b/apps/api/tests/test_find_job_os_actions.py
+@@ -0,0 +1,343 @@
++"""find-job-os local extension: dashboard action endpoints hand requests to Codex or
++append them to the workspace bot queue. Nothing here submits an application."""
++
++import hashlib
++import json
++import stat
++import threading
++from pathlib import Path
++from typing import Any
++
++import pytest
++from fastapi.testclient import TestClient
++
++QUEUE = Path("05_tracker/agent-data/bot-requests.jsonl")
++
++
++@pytest.fixture
++def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
++    monkeypatch.setenv("FIND_JOB_OS_ROOT", str(tmp_path))
++    monkeypatch.setenv("FIND_JOB_OS_HANDOFF", "bots")
++    monkeypatch.delenv("CODEX_BIN", raising=False)
++    return tmp_path
++
++
++def _job(client: TestClient, platform_id: str = "101", **extra: Any) -> str:
++    body = {
++        "platform": "greenhouse",
++        "platform_id": platform_id,
++        "title": "Solutions Engineer",
++        "company": "Example",
++        "url": f"https://boards.example.test/jobs/{platform_id}",
++        **extra,
++    }
++    job_id: str = client.post("/api/listings", json=body).json()["job_id"]
++    return job_id
++
++
++def _attach_cv(client: TestClient, workspace: Path, job_id: str, data: bytes = b"%PDF cv") -> int:
++    folder = workspace / "outputs/applications" / job_id
++    folder.mkdir(parents=True)
++    cv = folder / "CV.pdf"
++    cv.write_bytes(data)
++    content = (
++        f"Prepared locally; not submitted.\nFile: {cv}\nSHA256: {hashlib.sha256(data).hexdigest()}"
++    )
++    doc = client.post(f"/api/jobs/{job_id}/documents", json={"type": "cv", "content": content})
++    document_id: int = doc.json()["id"]
++    return document_id
++
++
++def _queue(workspace: Path) -> list[dict[str, Any]]:
++    path = workspace / QUEUE
++    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
++
++
++def test_find_jobs_is_queued_for_bots(client: TestClient, workspace: Path) -> None:
++    response = client.post("/job-search/run")
++    assert response.status_code == 202
++    body = response.json()
++    assert body["handoff"] == "bots" and "bots" in body["message"]
++    [record] = _queue(workspace)
++    assert record["id"] == body["request_id"]
++    assert record["action"] == "find_jobs" and record["job_id"] is None
++    assert record["requested_by"] == "dashboard" and record["status"] == "pending"
++    assert record["created_at"].endswith("+00:00")
++    assert stat.S_IMODE((workspace / QUEUE).stat().st_mode) == 0o600
++
++
++def test_prepare_cv_snapshot(client: TestClient, workspace: Path) -> None:
++    job_id = _job(client)
++    response = client.post(
++        "/job-search/prepare-cv", json={"job_id": job_id, "requested_by": "telegram"}
++    )
++    assert response.status_code == 202
++    [record] = _queue(workspace)
++    assert record["action"] == "prepare_cv" and record["job_id"] == job_id
++    assert record["job_title"] == "Solutions Engineer" and record["job_company"] == "Example"
++    assert record["job_url"] == "https://boards.example.test/jobs/101"
++    assert record["requested_by"] == "telegram"
++    assert "Do not submit" in record["instructions"]
++    assert "cv_sha256" not in record
++
++
++def test_apply_records_the_exact_confirmed_cv(client: TestClient, workspace: Path) -> None:
++    job_id = _job(client)
++    document_id = _attach_cv(client, workspace, job_id)
++    response = client.post("/job-search/apply", json={"job_id": job_id, "document_id": document_id})
++    assert response.status_code == 202
++    assert "Nothing has been submitted" in response.json()["message"]
++    [record] = _queue(workspace)
++    assert record["action"] == "apply" and record["cv_document_id"] == document_id
++    assert record["cv_path"] == str(workspace / "outputs/applications" / job_id / "CV.pdf")
++    assert record["cv_sha256"] == hashlib.sha256(b"%PDF cv").hexdigest()
++    # The job itself is untouched: queueing is not applying.
++    assert client.get(f"/api/jobs/{job_id}").json()["status"] == "new"
++
++
++def test_apply_without_selected_cv_asks_bots_to_prepare_one(
++    client: TestClient, workspace: Path
++) -> None:
++    job_id = _job(client)
++    assert client.post("/job-search/apply", json={"job_id": job_id}).status_code == 202
++    [record] = _queue(workspace)
++    assert record["cv_document_id"] is None and record["cv_sha256"] is None
++    assert "Prepare a truthful tailored CV" in record["instructions"]
++
++
++def test_second_open_apply_request_for_same_job_is_refused(
++    client: TestClient, workspace: Path
++) -> None:
++    job_id = _job(client)
++    assert client.post("/job-search/apply", json={"job_id": job_id}).status_code == 202
++    again = client.post("/job-search/apply", json={"job_id": job_id})
++    assert again.status_code == 409 and "already pending" in again.json()["detail"]
++    assert len(_queue(workspace)) == 1
++
++
++def test_changed_cv_and_finished_jobs_are_not_queued(client: TestClient, workspace: Path) -> None:
++    job_id = _job(client)
++    document_id = _attach_cv(client, workspace, job_id)
++    (workspace / "outputs/applications" / job_id / "CV.pdf").write_bytes(b"edited")
++    changed = client.post("/job-search/apply", json={"job_id": job_id, "document_id": document_id})
++    assert changed.status_code == 409
++    other = _job(client, "102")
++    client.post("/api/events", json={"job_id": other, "events": [{"event": "rejected"}]})
++    assert client.post("/job-search/apply", json={"job_id": other}).status_code == 409
++    assert client.post("/job-search/prepare-cv", json={"job_id": other}).status_code == 409
++    assert _queue(workspace) == []
++
++
++def test_foreign_origin_is_refused(client: TestClient, workspace: Path) -> None:
++    job_id = _job(client)
++    headers = {"Origin": "https://evil.example"}
++    assert client.post("/job-search/run", headers=headers).status_code == 403
++    assert (
++        client.post("/job-search/apply", json={"job_id": job_id}, headers=headers).status_code
++        == 403
++    )
++    local = client.post("/job-search/run", headers={"Origin": "http://127.0.0.1:3456"})
++    assert local.status_code == 202
++    assert len(_queue(workspace)) == 1
++
++
++def test_unknown_requester_is_rejected(client: TestClient, workspace: Path) -> None:
++    assert client.post("/job-search/run", json={"requested_by": "someone"}).status_code == 422
++
++
++def test_default_handoff_is_bots_without_codex(
++    client: TestClient, workspace: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.delenv("FIND_JOB_OS_HANDOFF")
++    monkeypatch.setenv("CODEX_BIN", str(workspace / "missing-codex"))
++    assert client.post("/job-search/run").status_code == 202
++    assert _queue(workspace)[0]["action"] == "find_jobs"
++
++
++def test_codex_mode_falls_back_to_bots_when_cli_cannot_run(
++    client: TestClient, workspace: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("FIND_JOB_OS_HANDOFF", "codex")
++    monkeypatch.setenv("CODEX_BIN", str(workspace / "missing-codex"))
++    thread = workspace / "05_tracker/agent-data/codex-thread-id"
++    thread.parent.mkdir(parents=True)
++    thread.write_text("00000000-0000-0000-0000-000000000000")
++    response = client.post("/job-search/run")
++    assert response.status_code == 202 and response.json()["handoff"] == "bots"
++
++
++def test_codex_mode_still_uses_codex(
++    client: TestClient, workspace: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    fake = workspace / "codex"
++    log = workspace / "codex.log"
++    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{log}"\n')
++    fake.chmod(0o755)
++    monkeypatch.setenv("FIND_JOB_OS_HANDOFF", "codex")
++    monkeypatch.setenv("CODEX_BIN", str(fake))
++    thread = workspace / "05_tracker/agent-data/codex-thread-id"
++    thread.parent.mkdir(parents=True)
++    thread.write_text("00000000-0000-0000-0000-000000000000")
++    response = client.post("/job-search/run")
++    assert response.status_code == 200
++    assert response.json() == {
++        "status": "queued",
++        "handoff": "codex",
++        "message": "Job search requested in Codex",
++    }
++    args = log.read_text().splitlines()
++    assert args[:3] == ["queue", "--thread", "00000000-0000-0000-0000-000000000000"]
++    assert args[-1].endswith("Report new strong matches and prepared applications here.")
++    assert _queue(workspace) == []
++
++
++def test_concurrent_appends_are_all_kept(client: TestClient, workspace: Path) -> None:
++    results: list[int] = []
++
++    def post() -> None:
++        results.append(client.post("/job-search/run").status_code)
++
++    threads = [threading.Thread(target=post) for _ in range(8)]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join()
++    assert results == [202] * 8
++    records = _queue(workspace)
++    assert len(records) == 8 and len({r["id"] for r in records}) == 8
++
++
++# --- Prepared document previews (PDF pages and DOCX rendered to static HTML) ---
++
++STUB_HTML = "<html><head><title>CV</title></head><body><p>Jane Doe CV</p></body></html>"
++
++
++def _record(client: TestClient, job_id: str, path: Path, data: bytes, kind: str = "cv") -> int:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_bytes(data)
++    content = (
++        "Prepared locally; not submitted.\n"
++        f"File: {path}\nSHA256: {hashlib.sha256(data).hexdigest()}"
++    )
++    doc = client.post(f"/api/jobs/{job_id}/documents", json={"type": kind, "content": content})
++    document_id: int = doc.json()["id"]
++    return document_id
++
++
++@pytest.fixture
++def converter(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
++    """A stand-in for macOS textutil that logs each call and prints fixed HTML."""
++    stub = workspace / "bin/textutil"
++    stub.parent.mkdir()
++    stub.write_text(
++        f'#!/bin/sh\necho "$@" >> "{workspace / "converter.log"}"\ncat <<"HTML"\n{STUB_HTML}\nHTML\n'
++    )
++    stub.chmod(0o755)
++    monkeypatch.setenv("TEXTUTIL_BIN", str(stub))
++    return workspace / "converter.log"
++
++
++def test_docx_preview_renders_sandboxed_html_and_caches_it(
++    client: TestClient, workspace: Path, converter: Path
++) -> None:
++    job_id = _job(client)
++    docx = workspace / "outputs/applications" / job_id / "CV.docx"
++    document_id = _record(client, job_id, docx, b"PK docx bytes")
++    url = f"/job-search/documents/{job_id}/{document_id}/html"
++    response = client.get(url)
++    assert response.status_code == 200, response.text
++    assert response.headers["content-type"] == "text/html; charset=utf-8"
++    csp = response.headers["content-security-policy"]
++    assert "default-src 'none'" in csp and "sandbox" in csp and "script-src" not in csp
++    assert response.headers["x-content-type-options"] == "nosniff"
++    assert "Jane Doe CV" in response.text
++    assert response.text.index("color-scheme") < response.text.index("<title>")
++    args = converter.read_text().split()
++    assert args[:5] == ["-convert", "html", "-encoding", "UTF-8", "-stdout"]
++    assert args[-1] == str(docx)
++    sha = hashlib.sha256(b"PK docx bytes").hexdigest()
++    assert (docx.parent / ".dashboard-preview" / f"{sha}.html").is_file()
++    assert client.get(url).status_code == 200
++    assert len(converter.read_text().splitlines()) == 1  # second view served from cache
++    original = client.get(f"/job-search/documents/{job_id}/{document_id}/preview")
++    assert original.status_code == 200 and original.content == b"PK docx bytes"
++    assert original.headers["content-disposition"].startswith("attachment")
++    assert original.headers["content-type"].startswith("application/vnd.openxmlformats")
++    # DOCX has no PDF pages to render.
++    assert client.get(f"/job-search/documents/{job_id}/{document_id}/pages").status_code == 404
++
++
++def test_changed_docx_is_refused(client: TestClient, workspace: Path, converter: Path) -> None:
++    job_id = _job(client)
++    docx = workspace / "outputs/applications" / job_id / "CV.docx"
++    document_id = _record(client, job_id, docx, b"original")
++    docx.write_bytes(b"edited later")
++    response = client.get(f"/job-search/documents/{job_id}/{document_id}/html")
++    assert response.status_code == 409
++    assert client.get(f"/job-search/documents/{job_id}/{document_id}/preview").status_code == 409
++    assert not converter.exists()
++
++
++def test_files_outside_outputs_are_not_served(
++    client: TestClient, workspace: Path, converter: Path, tmp_path_factory: pytest.TempPathFactory
++) -> None:
++    job_id = _job(client)
++    inside_workspace = _record(client, job_id, workspace / "notes/CV.docx", b"not in outputs")
++    elsewhere = tmp_path_factory.mktemp("elsewhere") / "CV.docx"
++    outside = _record(client, job_id, elsewhere, b"secret")
++    escape = workspace / "outputs/applications" / job_id / "escape.docx"
++    escape.parent.mkdir(parents=True, exist_ok=True)
++    escape.symlink_to(elsewhere)
++    symlinked = _record(client, job_id, escape, b"secret")
++    traversal_path = workspace / "outputs/applications" / job_id / "../../../notes/CV.docx"
++    content = f"File: {traversal_path}\nSHA256: {hashlib.sha256(b'not in outputs').hexdigest()}"
++    traversal = client.post(
++        f"/api/jobs/{job_id}/documents", json={"type": "cv", "content": content}
++    ).json()["id"]
++    for document_id in (inside_workspace, outside, symlinked, traversal):
++        for endpoint in ("html", "preview"):
++            response = client.get(f"/job-search/documents/{job_id}/{document_id}/{endpoint}")
++            assert response.status_code == 404, (document_id, endpoint)
++    assert not converter.exists()
++
++
++def test_legacy_outputs_path_and_other_doc_types(
++    client: TestClient, workspace: Path, converter: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    job_id = _job(client)
++    legacy = workspace / "outputs/example-role/Example_CV.pdf"
++    pdf_id = _record(client, job_id, legacy, b"%PDF legacy")
++    preview = client.get(f"/job-search/documents/{job_id}/{pdf_id}/preview")
++    assert preview.status_code == 200 and preview.content == b"%PDF legacy"
++    assert preview.headers["content-disposition"].startswith("inline")
++    pdfinfo = workspace / "bin/pdfinfo"
++    pdfinfo.write_text("#!/bin/sh\necho 'Pages:          2'\n")
++    pdfinfo.chmod(0o755)
++    monkeypatch.setenv("PDFINFO_BIN", str(pdfinfo))
++    pages = client.get(f"/job-search/documents/{job_id}/{pdf_id}/pages")
++    assert pages.status_code == 200 and pages.json() == {"pages": 2}
++    letter = workspace / "outputs/cover-letters/Letter.docx"
++    letter_id = _record(client, job_id, letter, b"letter", kind="cover_letter")
++    assert client.get(f"/job-search/documents/{job_id}/{letter_id}/html").status_code == 200
++    other_id = _record(client, job_id, workspace / "outputs/x/Other.docx", b"x", kind="other")
++    assert client.get(f"/job-search/documents/{job_id}/{other_id}/html").status_code == 404
++
++
++def test_docx_preview_without_converter_is_503(
++    client: TestClient, workspace: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    from app import main
++
++    monkeypatch.delenv("TEXTUTIL_BIN", raising=False)
++    monkeypatch.delenv("SOFFICE_BIN", raising=False)
++    monkeypatch.setenv("PATH", str(workspace / "empty"))
++    monkeypatch.setitem(main.PREVIEW_PROGRAMS, "textutil", ("TEXTUTIL_BIN", ()))
++    monkeypatch.setitem(main.PREVIEW_PROGRAMS, "soffice", ("SOFFICE_BIN", ()))
++    job_id = _job(client)
++    docx = workspace / "outputs/applications" / job_id / "CV.docx"
++    document_id = _record(client, job_id, docx, b"docx")
++    response = client.get(f"/job-search/documents/{job_id}/{document_id}/html")
++    assert response.status_code == 503 and "LibreOffice" in response.json()["detail"]
++    monkeypatch.setenv("TEXTUTIL_BIN", str(workspace / "missing-textutil"))
++    response = client.get(f"/job-search/documents/{job_id}/{document_id}/html")
++    assert response.status_code == 503 and "TEXTUTIL_BIN" in response.json()["detail"]
+diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx
+index df33da8..28cfd82 100644
+--- a/apps/web/src/App.tsx
++++ b/apps/web/src/App.tsx
+@@ -1,5 +1,5 @@
+ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+-import { Plus, RefreshCw } from "lucide-react";
++import { Plus, RefreshCw, Search } from "lucide-react";
+ import { AddJobDialog } from "./components/AddJobDialog";
+ import { BlockedCompaniesDialog } from "./components/BlockedCompaniesDialog";
+ import { Board } from "./components/Board";
+@@ -53,6 +53,8 @@ export default function App() {
+   const [showHelp, setShowHelp] = useState(false);
+   const [showAdd, setShowAdd] = useState(false);
+   const [showBlocked, setShowBlocked] = useState(false);
++  const [searchStarting, setSearchStarting] = useState(false);
++  const [searchMessage, setSearchMessage] = useState("");
+   const searchRef = useRef<HTMLInputElement>(null);
+   // The last card that held focus, so re-entering the board returns you there
+   // rather than always to the first card.
+@@ -222,10 +224,38 @@ export default function App() {
+ 
+   const noResults = jobs !== undefined && jobs.length > 0 && filtered.length === 0;
+ 
++  const runJobSearch = async () => {
++    setSearchStarting(true);
++    setSearchMessage("");
++    try {
++      const response = await fetch("/job-search/run", { method: "POST" });
++      const body = await response.json();
++      if (!response.ok) throw new Error(body.detail || "Could not start job search");
++      setSearchMessage(
++        body.handoff === "bots" && body.message
++          ? body.message
++          : "Search requested in Codex. Results will appear here as they are added.",
++      );
++    } catch (error) {
++      setSearchMessage(String(error));
++    } finally {
++      setSearchStarting(false);
++    }
++  };
++
+   return (
+     <div className="flex h-full flex-col">
+       <header className="flex items-center gap-4 border-b border-line px-4 py-3">
+         <h1 className="text-base font-semibold text-ink">Job Tracker</h1>
++        <button
++          type="button"
++          onClick={runJobSearch}
++          disabled={searchStarting}
++          className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-violet-600 px-3 py-2 text-sm font-medium text-white hover:bg-violet-700 disabled:opacity-60"
++        >
++          <Search size={16} />
++          {searchStarting ? "Requesting…" : "Find jobs"}
++        </button>
+         <IconButton
+           label="Refresh data"
+           onClick={() => refetch()}
+@@ -259,6 +289,11 @@ export default function App() {
+           cycleTheme={cycleTheme}
+         />
+       </header>
++      {searchMessage && (
++        <div role="status" className="border-b border-line px-4 py-2 text-sm text-ink-muted">
++          {searchMessage}
++        </div>
++      )}
+ 
+       <main className="min-h-0 flex-1">
+         {isLoading && <div className="p-6 text-sm text-ink-muted">Loading jobs…</div>}
+diff --git a/apps/web/src/components/Board.test.tsx b/apps/web/src/components/Board.test.tsx
+index 8f85894..6dae961 100644
+--- a/apps/web/src/components/Board.test.tsx
++++ b/apps/web/src/components/Board.test.tsx
+@@ -158,6 +158,16 @@ describe("Board drag interaction", () => {
+     expect(screen.queryByRole("button", { name: /ghosted/i })).toBeNull();
+   });
+ 
++  it("shows agent fit ratings on cards and distinguishes unassessed jobs", () => {
++    renderBoard([
++      makeJob({ id: "rated", meta: { agent_fit_score: 8 } }),
++      makeJob({ id: "unrated", meta: {} }),
++    ]);
++
++    expect(screen.getByText("AI fit 8/10")).toBeTruthy();
++    expect(screen.getByText("AI fit —")).toBeTruthy();
++  });
++
+   it("routes a drop onto an earlier column through the correction endpoint instead", async () => {
+     const { onEvent } = renderBoard([makeJob({ status: "applied" })]);
+     const target = dropZoneFor(STATUS_LABEL.seen);
+diff --git a/apps/web/src/components/Documents.test.tsx b/apps/web/src/components/Documents.test.tsx
+new file mode 100644
+index 0000000..f402f1d
+--- /dev/null
++++ b/apps/web/src/components/Documents.test.tsx
+@@ -0,0 +1,101 @@
++// find-job-os extension: prepared CVs and cover letters (a `File:` path plus its
++// `SHA256:`) get a Preview button. PDFs render as page images; DOCX files render as
++// server-converted HTML inside a fully sandboxed iframe.
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import type { JobDocument } from "@job-tracker/shared/api";
++import { Documents } from "./Documents";
++
++const SHA = "a".repeat(64);
++
++function makeDoc(file: string, type = "cv"): JobDocument {
++  return {
++    id: 50,
++    job_id: "job-1",
++    type,
++    requested: null,
++    provided: false,
++    content: `Prepared locally; not submitted.\nFile: ${file}\nSHA256: ${SHA}`,
++    created_at: "2026-10-01T00:00:00Z",
++    updated_at: "2026-10-01T00:00:00Z",
++  } as unknown as JobDocument;
++}
++
++function renderDocs(doc: JobDocument) {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  return render(
++    <QueryClientProvider client={client}>
++      <Documents jobId="job-1" documents={[doc]} />
++    </QueryClientProvider>,
++  );
++}
++
++function stubFetch(response: Response) {
++  const fetchMock = vi.fn(() => Promise.resolve(response));
++  vi.stubGlobal("fetch", fetchMock);
++  return fetchMock;
++}
++
++afterEach(() => {
++  cleanup();
++  vi.unstubAllGlobals();
++});
++
++describe("Documents preview", () => {
++  it("previews a DOCX CV in a sandboxed iframe with a download link", async () => {
++    const fetchMock = stubFetch(new Response("<html></html>", { status: 200 }));
++    renderDocs(makeDoc("/workspace/find-job-os/outputs/applications/job-1/CV.docx"));
++
++    fireEvent.click(screen.getByRole("button", { name: /Preview CV/ }));
++
++    const frame = await screen.findByTitle("CV preview");
++    expect(fetchMock).toHaveBeenCalledWith(
++      "/job-search/documents/job-1/50/html",
++      expect.objectContaining({ signal: expect.any(AbortSignal) }),
++    );
++    expect(frame.getAttribute("src")).toBe("/job-search/documents/job-1/50/html");
++    expect(frame.getAttribute("sandbox")).toBe("");
++    const download = screen.getByRole("link", { name: "Download the original DOCX" });
++    expect(download.getAttribute("href")).toBe("/job-search/documents/job-1/50/preview");
++    expect(download.hasAttribute("download")).toBe(true);
++  });
++
++  it("shows the server's reason when a DOCX changed since preparation", async () => {
++    stubFetch(
++      new Response(JSON.stringify({ detail: "Document changed since preparation" }), {
++        status: 409,
++        headers: { "Content-Type": "application/json" },
++      }),
++    );
++    renderDocs(makeDoc("/x/outputs/legacy/Letter.DOCX", "cover_letter"));
++
++    fireEvent.click(screen.getByRole("button", { name: /Preview Cover letter/ }));
++
++    expect((await screen.findByRole("alert")).textContent).toBe(
++      "Document changed since preparation",
++    );
++    expect(screen.queryByTitle("Cover letter preview")).toBeNull();
++  });
++
++  it("still renders PDF pages as images", async () => {
++    stubFetch(new Response(JSON.stringify({ pages: 2 }), { status: 200 }));
++    renderDocs(makeDoc("/x/outputs/example/CV.pdf"));
++
++    fireEvent.click(screen.getByRole("button", { name: /Preview CV/ }));
++
++    await waitFor(() => expect(screen.getAllByRole("img")).toHaveLength(2));
++    expect(screen.getByRole("img", { name: "CV page 1 of 2" }).getAttribute("src")).toBe(
++      "/job-search/documents/job-1/50/pages/1",
++    );
++    expect(screen.queryByTitle("CV preview")).toBeNull();
++  });
++
++  it("offers no preview for other files or document types", () => {
++    const { unmount } = renderDocs(makeDoc("/x/outputs/CV.txt"));
++    expect(screen.queryByRole("button", { name: /Preview/ })).toBeNull();
++    unmount();
++    renderDocs(makeDoc("/x/outputs/notes.docx", "other"));
++    expect(screen.queryByRole("button", { name: /Preview/ })).toBeNull();
++  });
++});
+diff --git a/apps/web/src/components/Documents.tsx b/apps/web/src/components/Documents.tsx
+index d34dd19..1db2fa0 100644
+--- a/apps/web/src/components/Documents.tsx
++++ b/apps/web/src/components/Documents.tsx
+@@ -1,5 +1,5 @@
+-import { useState } from "react";
+-import { Check, Pencil, Plus, Trash2, X } from "lucide-react";
++import { useEffect, useState } from "react";
++import { Check, Eye, Pencil, Plus, Trash2, X } from "lucide-react";
+ import type { DocumentCreate, DocumentUpdate, JobDocument } from "@job-tracker/shared/api";
+ import { formKeys } from "../lib/forms";
+ import { useAddDocument, useDeleteDocument, useUpdateDocument } from "../hooks";
+@@ -108,13 +108,69 @@ function DraftFields({
+   );
+ }
+ 
++// A prepared CV or cover letter records `File: <path>` and `SHA256: <hex>`; the
++// find-job-os server previews PDFs as page images and DOCX as static HTML.
++type PreviewKind = "pdf" | "docx";
++
++function previewKind(type: string, content: string): PreviewKind | null {
++  if (type !== "cv" && type !== "cover_letter") return null;
++  if (!/^SHA256: [a-f\d]{64}$/im.test(content)) return null;
++  const file = /^File: .+\.(pdf|docx)$/im.exec(content);
++  return file ? (file[1].toLowerCase() as PreviewKind) : null;
++}
++
++async function failureDetail(response: Response): Promise<string> {
++  try {
++    const body = (await response.json()) as { detail?: unknown };
++    if (typeof body.detail === "string") return body.detail;
++  } catch {
++    // Not JSON; fall through to the generic message.
++  }
++  return "Preview unavailable.";
++}
++
+ function DocumentCard({ jobId, doc }: { jobId: string; doc: JobDocument }) {
+   const updateDoc = useUpdateDocument();
+   const deleteDoc = useDeleteDocument();
+   const [editing, setEditing] = useState(false);
++  const [previewOpen, setPreviewOpen] = useState(false);
++  const [pageCount, setPageCount] = useState<number | null>(null);
++  const [htmlReady, setHtmlReady] = useState(false);
++  const [previewError, setPreviewError] = useState<string | null>(null);
+   const [draft, setDraft] = useState<Draft>(() => toDraft(doc));
+ 
+   const content = doc.content?.trim() ?? "";
++  const kind = previewKind(doc.type, content);
++  const base = `/job-search/documents/${encodeURIComponent(jobId)}/${doc.id}`;
++  const previewUrl = `${base}/preview`;
++  const pagesUrl = `${base}/pages`;
++  const htmlUrl = `${base}/html`;
++
++  useEffect(() => {
++    if (!previewOpen || !kind) return;
++    const controller = new AbortController();
++    // For DOCX this first request also converts and caches the HTML, so the iframe
++    // only loads once the server has confirmed the file is unchanged and readable.
++    fetch(kind === "pdf" ? pagesUrl : htmlUrl, { signal: controller.signal })
++      .then(async (response) => {
++        if (!response.ok) throw new Error(await failureDetail(response));
++        if (kind === "pdf") {
++          const { pages } = (await response.json()) as { pages: number };
++          setPageCount(pages);
++        } else {
++          setHtmlReady(true);
++        }
++        setPreviewError(null);
++      })
++      .catch((error: unknown) => {
++        if (!controller.signal.aborted) {
++          setPreviewError(error instanceof Error ? error.message : "Preview unavailable.");
++          setPageCount(null);
++          setHtmlReady(false);
++        }
++      });
++    return () => controller.abort();
++  }, [previewOpen, kind, pagesUrl, htmlUrl]);
+ 
+   const save = () => {
+     // The draft is DOM form state (plain strings), but the <select> options are
+@@ -198,6 +254,59 @@ function DocumentCard({ jobId, doc }: { jobId: string; doc: JobDocument }) {
+       {content && (
+         <ExpandableText text={content} className="text-prose leading-relaxed text-ink-soft" />
+       )}
++      {kind && (
++        <div className="mt-2">
++          <button
++            type="button"
++            onClick={() => setPreviewOpen((open) => !open)}
++            aria-expanded={previewOpen}
++            className="inline-flex items-center gap-1.5 rounded border border-line px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-surface-raised"
++          >
++            <Eye size={14} /> {previewOpen ? "Hide" : "Preview"} {docLabel(doc.type)}
++          </button>
++          {previewOpen && (
++            <div className="mt-2 overflow-hidden rounded border border-line">
++              {previewError && (
++                <p role="alert" className="p-3 text-xs text-ink-muted">
++                  {previewError}
++                </p>
++              )}
++              {!previewError && (kind === "pdf" ? pageCount === null : !htmlReady) && (
++                <p className="p-3 text-xs text-ink-muted">Loading preview…</p>
++              )}
++              {kind === "pdf" &&
++                pageCount !== null &&
++                Array.from({ length: pageCount }, (_, index) => (
++                  <img
++                    key={index}
++                    src={`${pagesUrl}/${index + 1}`}
++                    alt={`${docLabel(doc.type)} page ${index + 1} of ${pageCount}`}
++                    loading="lazy"
++                    className="block w-full bg-white"
++                  />
++                ))}
++              {kind === "docx" && htmlReady && (
++                <iframe
++                  src={htmlUrl}
++                  sandbox=""
++                  referrerPolicy="no-referrer"
++                  title={`${docLabel(doc.type)} preview`}
++                  className="block h-[75vh] min-h-96 w-full border-0 bg-white"
++                />
++              )}
++              <a
++                href={previewUrl}
++                {...(kind === "pdf"
++                  ? { target: "_blank", rel: "noopener noreferrer" }
++                  : { download: "" })}
++                className="block border-t border-line px-3 py-2 text-xs text-violet-600 hover:underline"
++              >
++                {kind === "pdf" ? "Open PDF in a new tab" : "Download the original DOCX"}
++              </a>
++            </div>
++          )}
++        </div>
++      )}
+     </div>
+   );
+ }
+diff --git a/apps/web/src/components/JobCard.tsx b/apps/web/src/components/JobCard.tsx
+index 17e9778..f3956a7 100644
+--- a/apps/web/src/components/JobCard.tsx
++++ b/apps/web/src/components/JobCard.tsx
+@@ -86,6 +86,22 @@ function JobCardImpl({ job, onOpen, onEvent, onNavigate }: Props) {
+   // and `unknown` are the default/uninformative cases — they'd just be noise on
+   // every card, so drop them and keep the badges for signals like `easy_apply`.
+   const applyBadges = job.apply_types.filter((a) => a !== "external" && a !== "unknown");
++  const rawFitScore = job.meta?.agent_fit_score;
++  const fitScore =
++    typeof rawFitScore === "number" &&
++    Number.isInteger(rawFitScore) &&
++    rawFitScore >= 0 &&
++    rawFitScore <= 10
++      ? rawFitScore
++      : null;
++  const fitColor =
++    fitScore === null
++      ? "bg-surface-hover text-ink-muted"
++      : fitScore >= 7
++        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
++        : fitScore >= 5
++          ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
++          : "bg-rose-500/15 text-rose-700 dark:text-rose-300";
+ 
+   // The same guarded forward moves the drawer offers, split into advancing the
+   // active funnel vs. setting a terminal outcome. Surfacing them on the card lets
+@@ -214,27 +230,32 @@ function JobCardImpl({ job, onOpen, onEvent, onNavigate }: Props) {
+         </button>
+       </div>
+ 
+-      {(job.platforms.length > 0 || applyBadges.length > 0 || isTerminal(job.status)) && (
+-        <div className="mt-2 flex flex-wrap gap-1">
+-          {isTerminal(job.status) && <StatusBadge status={job.status} />}
+-          {job.platforms.map((p) => (
+-            <span
+-              key={p}
+-              className="rounded bg-surface-hover px-1.5 py-0.5 text-micro text-ink-soft"
+-            >
+-              {p}
+-            </span>
+-          ))}
+-          {applyBadges.map((a) => (
+-            <span
+-              key={a}
+-              className="rounded bg-sky-500/15 px-1.5 py-0.5 text-micro text-sky-700 dark:text-sky-300"
+-            >
+-              {a}
+-            </span>
+-          ))}
+-        </div>
+-      )}
++      <div className="mt-2 flex flex-wrap gap-1">
++        <span
++          title={
++            fitScore === null
++              ? "No agent fit assessment yet"
++              : `Agent fit assessment: ${fitScore} out of 10`
++          }
++          className={`rounded px-1.5 py-0.5 text-micro font-semibold ${fitColor}`}
++        >
++          AI fit {fitScore === null ? "—" : `${fitScore}/10`}
++        </span>
++        {isTerminal(job.status) && <StatusBadge status={job.status} />}
++        {job.platforms.map((p) => (
++          <span key={p} className="rounded bg-surface-hover px-1.5 py-0.5 text-micro text-ink-soft">
++            {p}
++          </span>
++        ))}
++        {applyBadges.map((a) => (
++          <span
++            key={a}
++            className="rounded bg-sky-500/15 px-1.5 py-0.5 text-micro text-sky-700 dark:text-sky-300"
++          >
++            {a}
++          </span>
++        ))}
++      </div>
+ 
+       {job.attention && (
+         <div
+diff --git a/apps/web/src/components/SortMenu.test.tsx b/apps/web/src/components/SortMenu.test.tsx
+index 0b0226e..8b5f168 100644
+--- a/apps/web/src/components/SortMenu.test.tsx
++++ b/apps/web/src/components/SortMenu.test.tsx
+@@ -20,7 +20,7 @@ describe("SortMenu", () => {
+     expect(
+       screen.getByRole("menuitemradio", { name: "Updated (newest)" }).getAttribute("aria-checked"),
+     ).toBe("true");
+-    expect(screen.getAllByRole("menuitemradio")).toHaveLength(6);
++    expect(screen.getAllByRole("menuitemradio")).toHaveLength(8);
+   });
+ 
+   it("selects an option, closes, and updates the trigger label", () => {
+@@ -44,11 +44,15 @@ describe("SortMenu", () => {
+       screen.getByRole("menuitemradio", { name: "Updated (oldest)" }),
+     );
+     fireEvent.keyDown(menu, { key: "End" });
+-    expect(document.activeElement).toBe(screen.getByRole("menuitemradio", { name: "Title (Z–A)" }));
++    expect(document.activeElement).toBe(
++      screen.getByRole("menuitemradio", { name: "AI fit (lowest)" }),
++    );
+     fireEvent.keyDown(menu, { key: "Home" });
+     expect(document.activeElement).toBe(current);
+     fireEvent.keyDown(menu, { key: "ArrowUp" });
+-    expect(document.activeElement).toBe(screen.getByRole("menuitemradio", { name: "Title (Z–A)" }));
++    expect(document.activeElement).toBe(
++      screen.getByRole("menuitemradio", { name: "AI fit (lowest)" }),
++    );
+   });
+ 
+   it("closes with Escape and returns focus to the trigger", () => {
+diff --git a/apps/web/src/components/SortMenu.tsx b/apps/web/src/components/SortMenu.tsx
+index c2bfa32..8929ff7 100644
+--- a/apps/web/src/components/SortMenu.tsx
++++ b/apps/web/src/components/SortMenu.tsx
+@@ -17,7 +17,7 @@ function SortMenuDropdown({ value, onChange, onClose }: Props & { onClose: () =>
+   useFocusTrap(menuRef, onClose);
+ 
+   // Open on the current choice. This makes repeat visits predictable and still
+-  // leaves Arrow/Home/End to rove through all six radio items.
++  // leaves Arrow/Home/End to rove through all radio items.
+   useEffect(() => {
+     menuRef.current
+       ?.querySelector<HTMLElement>(`[role="menuitemradio"][data-value="${value}"]`)
+diff --git a/apps/web/src/components/detail/DetailDrawer.test.tsx b/apps/web/src/components/detail/DetailDrawer.test.tsx
+index 9e2c4fb..482593f 100644
+--- a/apps/web/src/components/detail/DetailDrawer.test.tsx
++++ b/apps/web/src/components/detail/DetailDrawer.test.tsx
+@@ -288,3 +288,59 @@ describe("DetailDrawer — the status line names the stage once", () => {
+     expect(container.textContent).not.toContain("· Added ·");
+   });
+ });
++
++describe("DetailDrawer — find-job-os handoff messages", () => {
++  function stubFetch(body: Record<string, unknown>, status = 202) {
++    const fetchMock = vi.fn(() => Promise.resolve(new Response(JSON.stringify(body), { status })));
++    vi.stubGlobal("fetch", fetchMock);
++    return fetchMock;
++  }
++
++  afterEach(() => {
++    vi.unstubAllGlobals();
++  });
++
++  it("shows the bot queue message for Tailor CV + cover letter", async () => {
++    const fetchMock = stubFetch({
++      status: "queued",
++      handoff: "bots",
++      message: "CV and cover letter preparation queued for your bots.",
++    });
++    await show(makeJob({ status: "seen" }));
++    fireEvent.click(screen.getByRole("button", { name: "Tailor CV + cover letter" }));
++    expect(
++      await screen.findByText("CV and cover letter preparation queued for your bots."),
++    ).toBeTruthy();
++    expect(fetchMock).toHaveBeenCalledWith(
++      "/job-search/prepare-cv",
++      expect.objectContaining({ method: "POST" }),
++    );
++  });
++
++  it("shows the bot queue message after authorizing Apply with agent", async () => {
++    stubFetch({
++      status: "queued",
++      handoff: "bots",
++      message: "Application request queued for your bots. Nothing has been submitted yet.",
++    });
++    await show(makeJob({ status: "seen" }));
++    fireEvent.click(screen.getByRole("button", { name: "Apply with agent" }));
++    fireEvent.click(await screen.findByRole("button", { name: "Apply" }));
++    expect(
++      await screen.findByText(
++        "Application request queued for your bots. Nothing has been submitted yet.",
++      ),
++    ).toBeTruthy();
++  });
++
++  it("keeps the Codex wording when the request went to Codex", async () => {
++    stubFetch({ status: "queued", handoff: "codex", message: "ignored" }, 200);
++    await show(makeJob({ status: "seen" }));
++    fireEvent.click(screen.getByRole("button", { name: "Tailor CV + cover letter" }));
++    expect(
++      await screen.findByText(
++        "Tailored CV and cover letter requested in Codex. Refresh this job after the task finishes.",
++      ),
++    ).toBeTruthy();
++  });
++});
+diff --git a/apps/web/src/components/detail/DetailDrawer.tsx b/apps/web/src/components/detail/DetailDrawer.tsx
+index 6937357..1e84856 100644
+--- a/apps/web/src/components/detail/DetailDrawer.tsx
++++ b/apps/web/src/components/detail/DetailDrawer.tsx
+@@ -87,6 +87,12 @@ export function DetailDrawer({ jobId, attention, onClose, onEvent, onNavigate }:
+   // Undo is armed on first click, applied on the second — a status change is not
+   // something to fire on a stray click.
+   const [undoArming, setUndoArming] = useState(false);
++  const [submitStarting, setSubmitStarting] = useState(false);
++  const [submitMessage, setSubmitMessage] = useState("");
++  const [submitQueued, setSubmitQueued] = useState(false);
++  const [cvStarting, setCvStarting] = useState(false);
++  const [cvMessage, setCvMessage] = useState("");
++  const [cvQueued, setCvQueued] = useState(false);
+   const [addNoteRequest, setAddNoteRequest] = useState<{ jobId: string; token: number } | null>(
+     null,
+   );
+@@ -94,6 +100,61 @@ export function DetailDrawer({ jobId, attention, onClose, onEvent, onNavigate }:
+   // The dialog surface — the root of the focus trap and initial focus target.
+   const asideRef = useRef<HTMLElement>(null);
+ 
++  useEffect(() => {
++    setSubmitMessage("");
++    setSubmitQueued(false);
++    setCvMessage("");
++    setCvQueued(false);
++  }, [jobId]);
++
++  async function tailorCv() {
++    setCvStarting(true);
++    setCvMessage("");
++    try {
++      const response = await fetch("/job-search/prepare-cv", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ job_id: jobId }),
++      });
++      const body = await response.json();
++      if (!response.ok) throw new Error(body.detail || "Could not start CV preparation");
++      setCvQueued(true);
++      setCvMessage(
++        body.handoff === "bots" && body.message
++          ? body.message
++          : "Tailored CV and cover letter requested in Codex. Refresh this job after the task finishes.",
++      );
++    } catch (error) {
++      setCvMessage(String(error));
++    } finally {
++      setCvStarting(false);
++    }
++  }
++
++  async function applyWithAgent(documentId?: number) {
++    setSubmitStarting(true);
++    setSubmitMessage("");
++    try {
++      const response = await fetch("/job-search/apply", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ job_id: jobId, document_id: documentId ?? null }),
++      });
++      const body = await response.json();
++      if (!response.ok) throw new Error(body.detail || "Could not start application");
++      setSubmitQueued(true);
++      setSubmitMessage(
++        body.handoff === "bots" && body.message
++          ? body.message
++          : "Application requested in Codex. Follow its progress in this task.",
++      );
++    } catch (error) {
++      setSubmitMessage(String(error));
++    } finally {
++      setSubmitStarting(false);
++    }
++  }
++
+   // Persist the header title/company edit — shared by the Save button and
+   // formKeys' Cmd+Enter so the write lives in one place.
+   function saveHeader() {
+@@ -486,7 +547,63 @@ export function DetailDrawer({ jobId, attention, onClose, onEvent, onNavigate }:
+               addNoteRequest={addNoteRequest?.jobId === jobId ? addNoteRequest.token : 0}
+             />
+ 
+-            <section className="mt-2 flex justify-end border-t border-line pt-4">
++            <section className="mt-2 flex items-center justify-between gap-3 border-t border-line pt-4">
++              <div className="flex min-w-0 flex-wrap items-center gap-2">
++                {["new", "seen", "to_apply"].includes(job.status) &&
++                  !cvQueued &&
++                  !cvStarting &&
++                  !submitQueued &&
++                  !submitStarting && (
++                    <button
++                      type="button"
++                      onClick={() => void tailorCv()}
++                      className="rounded border border-line px-3 py-2 text-xs font-medium text-ink hover:bg-surface-hover"
++                    >
++                      Tailor CV + cover letter
++                    </button>
++                  )}
++                {["new", "seen", "to_apply"].includes(job.status) &&
++                  !submitQueued &&
++                  !submitStarting &&
++                  !cvQueued &&
++                  !cvStarting && (
++                    <InlineConfirm
++                      trigger="Apply with agent"
++                      confirmLabel="Authorize an application to this job?"
++                      actionLabel="Apply"
++                      onConfirm={() => {
++                        const preparedCv = [...job.documents]
++                          .reverse()
++                          .find(
++                            (document) =>
++                              document.type === "cv" && document.content?.includes("SHA256: "),
++                          );
++                        void applyWithAgent(preparedCv?.id);
++                      }}
++                      className="bg-violet-600 px-3 py-2 font-medium text-white hover:bg-violet-700"
++                    />
++                  )}
++                {submitStarting && (
++                  <span role="status" className="text-xs text-ink-muted">
++                    Starting application…
++                  </span>
++                )}
++                {submitMessage && (
++                  <span role="status" className="text-xs text-ink-muted">
++                    {submitMessage}
++                  </span>
++                )}
++                {cvStarting && (
++                  <span role="status" className="text-xs text-ink-muted">
++                    Starting CV preparation…
++                  </span>
++                )}
++                {cvMessage && (
++                  <span role="status" className="text-xs text-ink-muted">
++                    {cvMessage}
++                  </span>
++                )}
++              </div>
+               <InlineConfirm
+                 trigger="Delete job"
+                 confirmLabel="Delete job and all its data?"
+diff --git a/apps/web/src/lib/jobSort.test.ts b/apps/web/src/lib/jobSort.test.ts
+index 5b2ace8..7670083 100644
+--- a/apps/web/src/lib/jobSort.test.ts
++++ b/apps/web/src/lib/jobSort.test.ts
+@@ -63,6 +63,8 @@ describe("sortJobs", () => {
+       "oldest_added",
+       "title_az",
+       "title_za",
++      "fit_highest",
++      "fit_lowest",
+     ] as const) {
+       expect(sortJobs(tied, order).map((item) => item.id)).toEqual(["job-a", "job-z"]);
+     }
+@@ -85,3 +87,34 @@ describe("sortJobs", () => {
+     }
+   });
+ });
++
++describe("AI fit sorting", () => {
++  it("sorts numeric grades in both directions and keeps invalid or missing grades last", () => {
++    const rated = [8, null, 0, 10, "9", -1, 11, 7.5].map((score, index) => ({
++      ...jobs[0],
++      id: String(index),
++      meta: { agent_fit_score: score },
++    }));
++    expect(sortJobs(rated, "fit_highest").map((item) => item.id)).toEqual([
++      "3",
++      "0",
++      "2",
++      "1",
++      "4",
++      "5",
++      "6",
++      "7",
++    ]);
++    expect(sortJobs(rated, "fit_lowest").map((item) => item.id)).toEqual([
++      "2",
++      "0",
++      "3",
++      "1",
++      "4",
++      "5",
++      "6",
++      "7",
++    ]);
++    expect(rated.map((item) => item.id)).toEqual(["0", "1", "2", "3", "4", "5", "6", "7"]);
++  });
++});
+diff --git a/apps/web/src/lib/jobSort.ts b/apps/web/src/lib/jobSort.ts
+index 28aba21..81a8844 100644
+--- a/apps/web/src/lib/jobSort.ts
++++ b/apps/web/src/lib/jobSort.ts
+@@ -7,6 +7,8 @@ export const SORT_OPTIONS = [
+   { value: "oldest_added", label: "Added (oldest)" },
+   { value: "title_az", label: "Title (A–Z)" },
+   { value: "title_za", label: "Title (Z–A)" },
++  { value: "fit_highest", label: "AI fit (highest)" },
++  { value: "fit_lowest", label: "AI fit (lowest)" },
+ ] as const;
+ 
+ export type SortOrder = (typeof SORT_OPTIONS)[number]["value"];
+@@ -58,6 +60,22 @@ function compareTimestamp(a: string, b: string): number {
+   return Date.parse(a) - Date.parse(b);
+ }
+ 
++function fitScore(job: JobSummary): number | null {
++  const score = job.meta?.agent_fit_score;
++  return typeof score === "number" && Number.isInteger(score) && score >= 0 && score <= 10
++    ? score
++    : null;
++}
++
++function compareFit(a: JobSummary, b: JobSummary, direction: 1 | -1): number {
++  const left = fitScore(a);
++  const right = fitScore(b);
++  if (left === null && right === null) return 0;
++  if (left === null) return 1;
++  if (right === null) return -1;
++  return direction * (left - right);
++}
++
+ export const JOB_COMPARATORS: Record<SortOrder, (a: JobSummary, b: JobSummary) => number> = {
+   recently_updated: (a, b) =>
+     compareTimestamp(b.updated_at, a.updated_at) || compareTitleCompanyId(a, b),
+@@ -67,6 +85,8 @@ export const JOB_COMPARATORS: Record<SortOrder, (a: JobSummary, b: JobSummary) =
+     compareTimestamp(b.created_at, a.created_at) || compareTitleCompanyId(a, b),
+   oldest_added: (a, b) =>
+     compareTimestamp(a.created_at, b.created_at) || compareTitleCompanyId(a, b),
++  fit_highest: (a, b) => compareFit(a, b, -1) || compareTitleCompanyId(a, b),
++  fit_lowest: (a, b) => compareFit(a, b, 1) || compareTitleCompanyId(a, b),
+   title_az: (a, b) => compareTitle(a.title, b.title, 1) || compareCompanyId(a, b),
+   title_za: (a, b) => compareTitle(a.title, b.title, -1) || compareCompanyId(a, b),
+ };
+diff --git a/docs/FEATURES.md b/docs/FEATURES.md
+index 79ba6f7..a5a345d 100644
+--- a/docs/FEATURES.md
++++ b/docs/FEATURES.md
+@@ -93,3 +93,15 @@ LinkedIn jobs and supported LinkedIn job emails in Gmail are the only built-in i
+ Built-in adapters can extend the public extension. Private or organization-specific adapters can live in a local overlay without being committed to the public repository. See the [extension adapter guide](../apps/extension/README.md) and [private overlay guide](PRIVATE.md) for implementation instructions.
+ 
+ Site layouts change, so source-specific capture occasionally needs an adapter update. The README's [support table](../README.md#whats-built-in-today) remains the authority for what is currently built in.
++
++## Sort the board
++
++Use the toolbar sort menu to order every column by AI fit, highest or lowest first. Unassessed jobs stay at the bottom in both directions; equal grades sort by title, company, then job ID. The selected order is remembered and included in shared board URLs.
++
++## find-job-os action handoff
++
++The local find-job-os extension adds Find jobs, Tailor CV + cover letter, and Apply with agent. Each button only queues a request. With `FIND_JOB_OS_HANDOFF=codex` and a working `CODEX_BIN`, the request goes to the linked Codex task; otherwise it is appended as a pending line to the workspace's `05_tracker/agent-data/bot-requests.jsonl` for its bots, and the dashboard shows "queued for your bots". An open application request for the same job blocks a duplicate. Nothing in the dashboard submits an application.
++
++## find-job-os document preview
++
++A CV or cover letter recorded as `File: <path>` plus `SHA256: <hex>` gets a Preview button when the file is a PDF or DOCX anywhere under the workspace's `outputs/` folder. PDFs render as page images (poppler `pdfinfo`/`pdftoppm`). DOCX files are converted once to static HTML (macOS `textutil`, else LibreOffice `soffice`; override with `TEXTUTIL_BIN`/`SOFFICE_BIN`), cached by SHA-256 in the file's `.dashboard-preview/` folder, and shown in a fully sandboxed frame with a strict content security policy, next to a link to download the original. A file that changed since it was recorded, or that resolves outside `outputs/`, is not shown.

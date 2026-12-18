@@ -1,0 +1,38 @@
+{
+  "updated": null,
+  "target_titles": [
+    "<your-target-title-1>",
+    "<your-target-title-2>"
+  ],
+  "search_sources": [
+    "LinkedIn saved and new listings",
+    "official company career pages",
+    "public applicant-tracking-system postings",
+    "<your-local-job-boards>"
+  ],
+  "source_priority": "Prefer the employer's official careers page when the same opening appears on multiple sites. Keep the LinkedIn URL as an additional source; verify that applications are not duplicates.",
+  "locations": [
+    "<your-target-locations>"
+  ],
+  "workplace": "<your-workplace-preferences: remote, hybrid, on-site, per location>",
+  "minimum_salary": null,
+  "salary_rule": "<your-salary-floor, or null for no minimum filter>. Do not answer a salary-expectations question with zero or 'any'. Ask when a numeric answer is required.",
+  "work_authorization": {
+    "<country>": null
+  },
+  "sponsorship_required": {
+    "<country>": null
+  },
+  "relocation": null,
+  "notice_period": null,
+  "submission_mode": "review",
+  "submission_note": "Review mode: prepare each application for the user's review. Never submit before the user has authorized that specific application.",
+  "minimum_fit_score": 7,
+  "max_new_jobs_per_run": 20,
+  "max_application_packs_per_run": 3,
+  "timezone": "<your-timezone, e.g. Europe/Lisbon>",
+  "cv_side_projects": "Omit side projects by default. Include only when directly relevant to the target job, in a separate section explicitly labeled side project, never as employment.",
+  "personal_website": "<your-website-url-or-null>",
+  "dashboard_handoff": "bots",
+  "dashboard_handoff_note": "Where dashboard buttons go: bots (append to 05_tracker/agent-data/bot-requests.jsonl), codex (linked Codex task), or auto (Codex when its CLI is found). The default is bots."
+}
