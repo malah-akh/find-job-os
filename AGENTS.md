@@ -1,12 +1,12 @@
 # find-job-os session guide
 
-This repository is the user's active job-search workspace. At the start of a job-search task, read `agent/WORKFLOW.md`, `agent/preferences.json`, and, once the user has created them, `01_profile/intake.md`, `01_profile/current_facts.md`, and `01_profile/evidence_bank.md`. A direct user correction is more current than these files; update the relevant source file when a durable fact or preference changes.
+This repository is the user's active job-search workspace. At the start of a job-search task, read `agent/WORKFLOW.md`, `agent/preferences.json`, and, once the user has created them, `01_profile/intake.md`, `01_profile/current_facts.md`, `01_profile/evidence_bank.md`, and `01_profile/application_qa.md`. A direct user correction is more current than these files; update the relevant source file when a durable fact or preference changes.
 
 ## Where work lives
 
 - `agent/WORKFLOW.md` defines the agent's sourcing, scoring, preparation, and submission process. Follow it for scheduled runs and application work.
 - The local Job Tracker dashboard is the application-status source of truth. Check it with `python3 tools/dashboard.py status`, start it with `python3 tools/dashboard.py start` if needed, and use `python3 tools/job_agent.py` for record changes. Its URL is `http://127.0.0.1:3456` while running. Personal tracker data is in ignored `05_tracker/agent-data/`.
-- Dashboard button requests are queued in `05_tracker/agent-data/bot-requests.jsonl` when `dashboard_handoff` is `bots`. Read them with `python3 tools/bot_requests.py list --pending`.
+- Dashboard button requests are queued in `05_tracker/agent-data/bot-requests.jsonl` when `dashboard_handoff` is `bots`. Read them with `python3 tools/bot_requests.py list --pending`. Prepared-but-unsubmitted jobs belong in **Ready to submit** (`to_apply`); record CV path, apply URL, and blocker with `python3 tools/job_agent.py prepared`. Company connections live in `jobs.meta.connections` and are updated with `python3 tools/job_agent.py connection`.
 - `02_strategy/search_plan.md` has the 0–10 fit scorecard. Application packs go in `outputs/applications/<job-id>/`. `agent/README.md` documents the dashboard and adapter commands.
 
 ## Current guardrails

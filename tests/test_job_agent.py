@@ -36,11 +36,11 @@ class AgentTests(unittest.TestCase):
         self.assertIsNone(job_agent.fit_score_from_note("No fit score assigned yet"))
 
     def test_save_fit_score_preserves_other_job_metadata(self):
-        detail = {"meta": {"owner": "Jane", "agent_fit_score": 5}}
+        detail = {"meta": {"owner": "user", "agent_fit_score": 5}}
         with patch.object(job_agent, "api", return_value={}) as api:
             self.assertTrue(job_agent.save_fit_score("job1", 8, detail))
         api.assert_called_once_with(
-            "/jobs/job1", {"meta": {"owner": "Jane", "agent_fit_score": 8}}, "PATCH"
+            "/jobs/job1", {"meta": {"owner": "user", "agent_fit_score": 8}}, "PATCH"
         )
 
     def test_backfill_dry_run_does_not_write(self):

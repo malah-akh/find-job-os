@@ -73,7 +73,7 @@ class Workspace(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()  # macOS: /var -> /private/var
-        self.docx = make_docx(self.root / "CV.docx", "Jane Doe",
+        self.docx = make_docx(self.root / "CV.docx", "Sample Candidate",
                               ["Solutions ", "Engineer", "\t", "2024–Present"], "• Led on-premises rollouts")
         words = patch.object(cv_pdf, "pdf_word_orders", side_effect=fake_pdf_words)
         words.start()
@@ -109,7 +109,7 @@ class ExportTests(Workspace):
         old = self.docx.with_suffix(".pdf")
         old.write_bytes(b"%PDF-1.7\nprevious version")
         with self.assertRaisesRegex(cv_pdf.PdfExportError, "differs from the DOCX.*deleted"):
-            cv_pdf.export_pdf(self.docx, available=[("stub", stub_converter("Jane Doe Invented"))])
+            cv_pdf.export_pdf(self.docx, available=[("stub", stub_converter("Sample Candidate Invented"))])
         self.assertEqual(old.read_bytes(), b"%PDF-1.7\nprevious version")
         self.assertEqual(self.leftovers(), [])
 
@@ -341,7 +341,7 @@ class RealConversionTests(unittest.TestCase):
 
     def test_libreoffice_round_trip_keeps_every_word(self):
         with tempfile.TemporaryDirectory() as tmp:
-            docx = make_docx(Path(tmp) / "Real_CV.docx", "Jane Doe",
+            docx = make_docx(Path(tmp) / "Real_CV.docx", "Sample Candidate",
                              ["Principal Pre Sales AI Engineer", "\t", "Mar 2026–Sep 2026"],
                              "• Led discovery, integration-oriented design and on-premises installs")
             pdf = cv_pdf.export_pdf(docx)

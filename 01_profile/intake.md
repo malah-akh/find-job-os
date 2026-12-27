@@ -65,6 +65,8 @@ List 8–12 achievements. Use approximate numbers only when you can defend them.
 - Publications, talks, demos, case studies, or work samples:
 - References who have agreed to help:
 
+Reusable application-form answers belong in [`application_qa.md`](application_qa.md). Ask once, then remember the confirmed answer for later forms.
+
 ## Network starting points
 
 - Former colleagues or managers to reconnect with:

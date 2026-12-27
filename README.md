@@ -11,9 +11,20 @@ It ships with a local job-tracker dashboard, a bot request queue, and a verified
 3. Put your current resume, portfolio links, and useful past reviews in `materials/private/` (ignored by Git).
 4. Build the dashboard once (see [`agent/README.md`](agent/README.md)), then start it with `python3 tools/dashboard.py start` and open http://127.0.0.1:3456. The dashboard is the agent's current source of truth.
 5. Use [`03_templates/job_analysis.md`](03_templates/job_analysis.md) before each serious application.
-6. Run the weekly review in [`02_strategy/weekly_review.md`](02_strategy/weekly_review.md), then change the channel or message that is underperforming.
+6. Save reusable form answers in [`01_profile/application_qa.md`](01_profile/application_qa.md) the first time a question appears, then reuse them.
+7. Run the weekly review in [`02_strategy/weekly_review.md`](02_strategy/weekly_review.md), then change the channel or message that is underperforming.
 
 If you imported the Job Master bot template, its first-run setup walks through these steps and creates the job-search bots, group chat, and dashboard for you.
+
+## Dashboard capabilities
+
+The local dashboard at http://127.0.0.1:3456 is the board and the handoff surface for agent work. Details and commands are in [`agent/README.md`](agent/README.md).
+
+- **Ready to submit (`to_apply`)**: prepared-but-unsubmitted applications sit in this column. Each card shows **Ready** or **Blocked**. The job drawer `PrepPanel` shows the CV path, apply URL, and blocker.
+- **Apply with agent**: a centered confirmation dialog reports **Sent to your agents** or **Request not sent**. Live badges track **Queued for agent**, **Agent working**, **Waiting on you**, **Agent done**, and **Agent failed**. A second open request for the same job is refused with HTTP 409.
+- **Sync status**: `GET /job-search/sync-status` feeds `SyncStatusChip`. The chip warns when the last sync is more than 8 hours old, so stale agent badges are not treated as current work.
+- **Reply to agent**: `POST /job-search/jobs/{job_id}/respond` and `ReplyToAgentPanel` let you answer a blocker in the drawer, optionally approve submit-once-filled, confirm in a modal, and see a **Reply queued** badge.
+- **Connections and referrals**: stored in `jobs.meta.connections` with no SQLite schema change. Cards show a compact `N connections` badge, or a green **Referred** badge. The drawer **Connections & referrals** section has an inline status dropdown (`Potential intro`, `Asked`, `Referred`, `Connected`) and a **+ Add connection** form. The same records are available through `POST`/`PATCH`/`DELETE /job-search/jobs/{job_id}/connections` and `python3 tools/job_agent.py connection`.
 
 ## Default operating rhythm
 
@@ -33,7 +44,7 @@ Prioritize in this order:
 
 ## Folder map
 
-- `01_profile/` — blank intake, plus your own search criteria and a reusable bank of verified accomplishments (you create these).
+- `01_profile/` — blank intake, reusable application Q&A, plus your own search criteria and a bank of verified accomplishments (you create the last two).
 - `02_strategy/` — channel plan, scorecard, experiments, and review routine.
 - `03_templates/` — job analysis, outreach, and interview templates.
 - `04_research/` — source notes on job-search best practices.

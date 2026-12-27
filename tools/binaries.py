@@ -2,7 +2,7 @@
 
 Lookup order for every program:
 1. its environment variable (for example ``CODEX_BIN``), when set;
-2. the location this workspace used on the original macOS setup, when it exists there;
+2. the location this workspace used on the original development Mac, when it exists there;
 3. ``PATH`` (``shutil.which``);
 4. common Homebrew/local install folders (``/opt/homebrew/bin``, ``/usr/local/bin``),
    for launches whose ``PATH`` lacks them.
