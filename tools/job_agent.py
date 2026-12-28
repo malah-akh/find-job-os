@@ -225,11 +225,12 @@ def prep_date(value):
     return value
 
 
-def mark_prepared(job_id, cv, apply_url, blocker="", date=None):
+def mark_prepared(job_id, cv, apply_url, blocker="", date=None, status=None):
     """Record a fully prepared but not yet submitted application as Ready to submit.
 
-    Sets status to_apply (a correction when the job is already past to_apply or
-    closed out), stores prep_cv_path / apply_url / prep_blocker / prep_date in
+    Sets status in_prep when --blocker is non-empty, otherwise to_apply ("Ready to
+    submit"), unless --status overrides it (a correction when the job is already past
+    the target or closed out). Stores prep_cv_path / apply_url / prep_blocker / prep_date in
     jobs.meta, and adds a note. Nothing is submitted.
     """
     if not re.fullmatch(r"[0-9a-f]{32}", job_id or ""):
@@ -246,6 +247,9 @@ def mark_prepared(job_id, cv, apply_url, blocker="", date=None):
         raise ValueError("--apply-url must be an http(s) URL")
     blocker = (blocker or "").strip()
     day = prep_date(date)
+    target = status or ("in_prep" if blocker else "to_apply")
+    if target not in ("in_prep", "to_apply"):
+        raise ValueError("--status must be in_prep or to_apply")
 
     detail = api("/jobs/" + job_id)
     current = detail["status"]
@@ -253,15 +257,15 @@ def mark_prepared(job_id, cv, apply_url, blocker="", date=None):
     summary += f"; blocker: {blocker}" if blocker else "; no blocker, ready to submit"
     summary += f" (prepared {day})"
 
-    if current != "to_apply":
-        rank = {"new": 0, "seen": 1, "to_apply": 2}
-        if current in rank:
+    if current != target:
+        rank = {"new": 0, "seen": 1, "in_prep": 2, "to_apply": 3}
+        if current in rank and rank[current] < rank[target]:
             state = api("/events", {"job_id": job_id, "events": [
-                {"event": "to_apply", "meta": {"source": "codex", "note": summary}}]})
+                {"event": target, "meta": {"source": "codex", "note": summary}}]})
         else:
-            state = api("/jobs/" + job_id + "/corrections", {"status": "to_apply", "reason": summary})
-        if state.get("status") != "to_apply":
-            raise ValueError(f"Status stayed {state.get('status')}; could not set to_apply")
+            state = api("/jobs/" + job_id + "/corrections", {"status": target, "reason": summary})
+        if state.get("status") != target:
+            raise ValueError(f"Status stayed {state.get('status')}; could not set {target}")
 
     fresh = api("/jobs/" + job_id)
     meta = dict(fresh.get("meta") or {})
@@ -329,21 +333,22 @@ def main():
     p = sub.add_parser("note"); p.add_argument("job_id"); p.add_argument("text")
     p = sub.add_parser("backfill-scores"); p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("status"); p.add_argument("job_id")
-    p.add_argument("status", choices=["seen", "to_apply", "applied", "in_process", "offered", "skipped", "closed", "withdrawn", "rejected", "ghosted"])
+    p.add_argument("status", choices=["seen", "in_prep", "to_apply", "applied", "in_process", "offered", "skipped", "closed", "withdrawn", "rejected", "ghosted"])
     p.add_argument("--evidence", required=True)
     p.add_argument("--date", help="when it happened: YYYY-MM-DD (stored as 12:00 UTC) or ISO timestamp with offset")
     which_cv = p.add_mutually_exclusive_group()
     which_cv.add_argument("--cv", help="applied only: path of the attached CV that was submitted")
     which_cv.add_argument("--document-id", type=int, help="applied only: id of the attached CV record that was submitted")
     p = sub.add_parser("correct"); p.add_argument("job_id")
-    p.add_argument("status", choices=["new", "seen", "to_apply", "applied", "in_process", "offered", "skipped", "closed", "withdrawn", "rejected", "ghosted"])
+    p.add_argument("status", choices=["new", "seen", "in_prep", "to_apply", "applied", "in_process", "offered", "skipped", "closed", "withdrawn", "rejected", "ghosted"])
     p.add_argument("--reason", required=True)
-    p = sub.add_parser("prepared", help="mark a prepared-but-not-submitted application as Ready to submit (to_apply)")
+    p = sub.add_parser("prepared", help="record a prepared-but-not-submitted application: in_prep when --blocker is set, otherwise Ready to submit (to_apply)")
     p.add_argument("job_id", help="full 32-character job id")
     p.add_argument("--cv", required=True, help="path of the tailored CV PDF")
     p.add_argument("--apply-url", required=True, help="URL of the application form")
     p.add_argument("--blocker", default="", help="what stops submission; omit when ready")
     p.add_argument("--date", help="prep date YYYY-MM-DD (default: today)")
+    p.add_argument("--status", choices=["in_prep", "to_apply"], help="override the status (default: in_prep when --blocker is set, otherwise to_apply)")
     p = sub.add_parser("connection", help="add, update, remove or list company connections/referrals on a job")
     p.add_argument("job_id", help="full 32-character job id")
     p.add_argument("--name", help="contact name, or a description if not yet identified")
@@ -382,7 +387,15 @@ def main():
                     check_backdate(detail, ts)
                 if wants_cv:
                     cv = applied_cv(detail, args.cv, args.document_id)
+            before = api("/jobs/" + args.job_id)["status"] if args.status == "in_prep" else None
             result = api("/events", status_payload(args.job_id, args.status, args.evidence, ts, cv))
+            if (result["status"] != args.status and args.status == "in_prep" and not ts
+                    and before in ("to_apply", "applied", "in_process", "offered", "skipped", "closed",
+                                   "withdrawn", "rejected", "ghosted")):
+                # Moving back into In prep (e.g. Ready to submit -> In prep) is a deliberate
+                # correction, which the organic forward-only event cannot do.
+                result = api("/jobs/" + args.job_id + "/corrections",
+                             {"status": "in_prep", "reason": args.evidence})
             if result["status"] != args.status:
                 raise ValueError(f'Status preserved as {result["status"]}; requested transition was not permitted')
         elif args.command == "correct":
@@ -390,7 +403,7 @@ def main():
                 raise ValueError("A correction needs a reason")
             result = api("/jobs/" + args.job_id + "/corrections", {"status": args.status, "reason": args.reason})
         elif args.command == "prepared":
-            result = mark_prepared(args.job_id, args.cv, args.apply_url, args.blocker, args.date)
+            result = mark_prepared(args.job_id, args.cv, args.apply_url, args.blocker, args.date, args.status)
         elif args.command == "connection":
             result = manage_connection(args)
         elif args.command == "note":

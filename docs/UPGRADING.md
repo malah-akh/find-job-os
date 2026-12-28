@@ -29,6 +29,37 @@ Do not paste passwords, cookies, or profile exports into chat or into this repos
 
 Newest first. Each entry is one dated update an existing Job Master can apply.
 
+### 2026-12-28 — In prep status and patch refresh
+
+Existing local dashboards need this entry. The board gains an orange **In prep** column before **Ready to submit**. Use `in_prep` for blocked packs or packs still being prepared. Use `to_apply` only when the pack is unblocked and ready to submit.
+
+`python3 tools/job_agent.py status` and `correct` accept `in_prep`. `python3 tools/job_agent.py prepared` sets `in_prep` when `--blocker` is set, otherwise `to_apply`. Pass `--status in_prep` or `--status to_apply` to override that choice.
+
+**Skills**
+
+- Treat **In prep** as the column for blocked or still-being-prepared application packs.
+- Move a job to **Ready to submit** only when it has no blocker.
+- Always start the dashboard with `python3 tools/dashboard.py start` from the find-job-os folder. Starting the job-tracker app directly runs the plain upstream app without the find-job-os features.
+
+**Sub-bot instructions**
+
+- Job Master: after this upgrade, tell the owner to pull and restart through `tools/dashboard.py start`.
+- Find Job OS Dev: keep the local dashboard as the source of truth. Record blocked or unfinished packs as `in_prep`, and unblocked packs as `to_apply`.
+- Application Prep: when a pack still has a blocker, leave the job in `in_prep`. When the blocker is cleared, move it to `to_apply`.
+
+**Canonical files**
+
+- `tools/dashboard-actions.patch`: refreshed local dashboard patch, including the **In prep** column.
+- `tools/dashboard-actions-history/2026-12-28-public.patch`: previous public patch, so `tools/dashboard.py start` can replace it on existing installs.
+- `tools/job_agent.py`: `status` and `correct` accept `in_prep`; `prepared` chooses `in_prep` or `to_apply`.
+- `README.md`: warn that the dashboard must be started with `python3 tools/dashboard.py start`.
+
+**Routines**
+
+1. `git pull` in the find-job-os folder, with the owner's approval.
+2. Run `python3 tools/dashboard.py start` from that folder, with approval, so the previous patch is replaced and the web UI is rebuilt.
+3. Do not start the job-tracker app directly. That skips the find-job-os features: prep panel, blockers and Reply to agent, Apply with agent buttons, and status badges. `tracker_agent_status` then shows as a raw custom field.
+
 ### 2026-12-28 — Local dashboard by default
 
 Existing Job Master bots that built a Canvas Page, or that have no dashboard, need this entry. Install the full local Find Job OS dashboard on the owner's own registered computer, not the bot's computer. Expect 10 to 15 minutes. Each command needs the owner's approval before it runs. Follow the README section **Install the dashboard** and [`agent/README.md`](../agent/README.md) **Build after install**. Keep the current upstream URL `https://github.com/Muatasim-Aswad/job-tracker` and the pinned revision in `agent/upstream.json`.
