@@ -9,12 +9,13 @@ It ships with a local job-tracker dashboard, a bot request queue, and a verified
 1. Complete [`01_profile/intake.md`](01_profile/intake.md). Short answers are enough. Create `01_profile/current_facts.md` and `01_profile/evidence_bank.md` from your answers (verified facts and sourced achievements only).
 2. Copy [`agent/preferences.example.json`](agent/preferences.example.json) over `agent/preferences.json` if you want a fresh copy, then replace every `<placeholder>` with your own target titles, locations, salary floor, and timezone.
 3. Put your current resume, portfolio links, and useful past reviews in `materials/private/` (ignored by Git).
-4. Build the dashboard once (see [`agent/README.md`](agent/README.md)), then start it with `python3 tools/dashboard.py start` and open http://127.0.0.1:3456. The dashboard is the agent's current source of truth.
-5. Use [`03_templates/job_analysis.md`](03_templates/job_analysis.md) before each serious application.
-6. Save reusable form answers in [`01_profile/application_qa.md`](01_profile/application_qa.md) the first time a question appears, then reuse them.
-7. Run the weekly review in [`02_strategy/weekly_review.md`](02_strategy/weekly_review.md), then change the channel or message that is underperforming.
+4. Sign in once to LinkedIn in the bot's computer browser. That one session is shared by every bot on that computer. Job Scout uses it for logged-in LinkedIn Jobs search and filters (date posted, remote, **In your network**), 1st- and 2nd-degree connection checks at each company for referrals, and reading your profile to seed `01_profile/current_facts.md` and flag CV vs LinkedIn mismatches. LinkedIn use is read-only: never post, message, connect, endorse, or apply without your explicit approval. If the session expires, the bots ask you to sign in again. Record whether a LinkedIn session is available in [`02_strategy/search_plan.md`](02_strategy/search_plan.md).
+5. Build the dashboard once (see [`agent/README.md`](agent/README.md)), then start it with `python3 tools/dashboard.py start` and open http://127.0.0.1:3456. The dashboard is the agent's current source of truth.
+6. Use [`03_templates/job_analysis.md`](03_templates/job_analysis.md) before each serious application.
+7. Save reusable form answers in [`01_profile/application_qa.md`](01_profile/application_qa.md) the first time a question appears, then reuse them.
+8. Run the weekly review in [`02_strategy/weekly_review.md`](02_strategy/weekly_review.md), then change the channel or message that is underperforming.
 
-If you imported the Job Master bot template, its first-run setup walks through these steps and creates the job-search bots, group chat, and dashboard for you.
+If you imported the Job Master bot template, its first-run setup walks through these steps, including the LinkedIn sign-in, and creates the job-search bots, group chat, and dashboard for you. Imported bots are separate copies and do not update automatically. If you imported an older template version, follow [`docs/UPGRADING.md`](docs/UPGRADING.md).
 
 ## Dashboard capabilities
 
@@ -45,7 +46,8 @@ Prioritize in this order:
 ## Folder map
 
 - `01_profile/` — blank intake, reusable application Q&A, plus your own search criteria and a bank of verified accomplishments (you create the last two).
-- `02_strategy/` — channel plan, scorecard, experiments, and review routine.
+- `02_strategy/` — channel plan, LinkedIn session status, scorecard, experiments, and review routine.
+- `docs/` — upgrade notes for people who imported an older Job Master template.
 - `03_templates/` — job analysis, outreach, and interview templates.
 - `04_research/` — source notes on job-search best practices.
 - `05_tracker/` — the dashboard's local database and bot queue live in `05_tracker/agent-data/` (ignored by Git).
@@ -63,6 +65,10 @@ Prioritize in this order:
 - Use company career pages to confirm roles before sharing sensitive information.
 - Never pay for equipment or training as a condition of receiving a job.
 - Nothing is submitted to an employer without your explicit approval of that specific application and CV.
+
+## Upgrading an older template
+
+Imported Job Master bots do not pick up later template changes on their own. See [`docs/UPGRADING.md`](docs/UPGRADING.md) for a copy-paste upgrade message, or re-import the latest template.
 
 ## Tests
 

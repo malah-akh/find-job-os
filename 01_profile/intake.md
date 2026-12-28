@@ -60,6 +60,7 @@ List 8–12 achievements. Use approximate numbers only when you can defend them.
 ## Search assets
 
 - LinkedIn URL:
+- LinkedIn session: sign in once in the bot's computer browser when asked. Use is read-only.
 - Portfolio / GitHub / website:
 - Current resume filename:
 - Publications, talks, demos, case studies, or work samples:

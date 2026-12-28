@@ -1,6 +1,6 @@
 # find-job-os session guide
 
-This repository is the user's active job-search workspace. At the start of a job-search task, read `agent/WORKFLOW.md`, `agent/preferences.json`, and, once the user has created them, `01_profile/intake.md`, `01_profile/current_facts.md`, `01_profile/evidence_bank.md`, and `01_profile/application_qa.md`. A direct user correction is more current than these files; update the relevant source file when a durable fact or preference changes.
+This repository is the user's active job-search workspace. At the start of a job-search task, read `agent/WORKFLOW.md`, `agent/preferences.json`, `02_strategy/search_plan.md`, and, once the user has created them, `01_profile/intake.md`, `01_profile/current_facts.md`, `01_profile/evidence_bank.md`, and `01_profile/application_qa.md`. A direct user correction is more current than these files; update the relevant source file when a durable fact or preference changes.
 
 ## Where work lives
 
@@ -12,6 +12,7 @@ This repository is the user's active job-search workspace. At the start of a job
 ## Current guardrails
 
 - Search only the locations and workplace types in `agent/preferences.json`. Verify country-specific eligibility and every mandatory application answer. Unknown work authorization is unknown, not a "yes".
+- LinkedIn use is read-only. If `search_plan.md` records an available session, Job Scout may use the signed-in browser for Jobs search, connection checks, and reading the owner's profile. Never post, message, connect, endorse, or apply without explicit approval. If the session expired, ask the owner to sign in again.
 - Never invent career facts, achievements, metrics, dates, qualifications, work authorization, salary, or availability. The evidence bank is the source for supported claims.
 - CVs and cover letters are PDFs. A DOCX is only the editable source; export it with `tools/cv_pdf.py`, then attach and upload only the PDF.
 - Review mode is the default (`submission_mode` in `agent/preferences.json`). Prepare role-specific CVs and answers for the user's review. Submit only when the user has authorized that specific application, and mark it `applied` only after observing submission confirmation.

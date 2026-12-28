@@ -2,6 +2,8 @@
 
 The dashboard reuses [Job Tracker](https://github.com/Muatasim-Aswad/job-tracker), MIT licensed, version 1.1.0. Its pinned revision is in `upstream.json`. The agent uses `WORKFLOW.md` and `preferences.json`; the dashboard is the persistent store and user interface. No additional AI API key is needed for this arrangement.
 
+Onboarding includes one LinkedIn sign-in in this computer's browser. All bots on the computer share that session. Job Scout uses it read-only for logged-in Jobs search, connection checks, and reading the owner's profile. Record whether the session is available in `02_strategy/search_plan.md`. If it expires, ask the owner to sign in again. Never post, message, connect, endorse, or apply without explicit approval. Older imported templates need the steps in [`docs/UPGRADING.md`](../docs/UPGRADING.md).
+
 ## Open and run
 
 From this workspace:
