@@ -2,6 +2,8 @@
 
 The dashboard reuses [Job Tracker](https://github.com/Muatasim-Aswad/job-tracker), MIT licensed, version 1.1.0. Its pinned revision is in `upstream.json`. The agent uses `WORKFLOW.md` and `preferences.json`; the dashboard is the persistent store and user interface. No additional AI API key is needed for this arrangement.
 
+Onboarding includes one LinkedIn sign-in in this computer's browser. All bots on the computer share that session. Job Scout uses it read-only for logged-in Jobs search, connection checks, and reading the owner's profile. Record whether the session is available in `02_strategy/search_plan.md`. If it expires, ask the owner to sign in again. Never post, message, connect, endorse, or apply without explicit approval. Older imported templates catch up through [`docs/UPGRADING.md`](../docs/UPGRADING.md): Job Master compares that changelog with the last applied entry date in `02_strategy/search_plan.md` and applies newer entries only after the owner says yes.
+
 ## Open and run
 
 From this workspace:
@@ -15,17 +17,49 @@ python3 tools/dashboard.py restart
 
 Open **http://127.0.0.1:3456**. The dashboard is available on this computer while its local process is running. It is not a public hosted website and does not launch automatically when the computer boots. A scheduled agent run can start it.
 
-Use **Find jobs** in the dashboard header to request an immediate run of the job-search workflow. **Tailor CV + cover letter** and **Apply with agent** at the bottom of a job request work for that one job. Where the buttons go depends on the handoff mode (see below); a button reports when the request was queued, and results appear as the agent adds them.
+Use **Find jobs** in the dashboard header to request an immediate run of the job-search workflow. **Tailor CV + cover letter** and **Apply with agent** in a job drawer request work for that one job. Where the buttons go depends on the handoff mode (see below). After a click, a centered dialog reports **Sent to your agents** or **Request not sent**. Live badges on the card and drawer show **Queued for agent**, **Agent working**, **Waiting on you**, **Agent done**, or **Agent failed**. A second open `find_jobs`, `prepare_cv`, or `apply` request is refused with HTTP 409.
 
 The local dashboard extension is stored in `tools/dashboard-actions.patch` and reapplied when the upstream checkout is rebuilt. If you keep earlier versions in `tools/dashboard-actions-history/`, `dashboard.py start` replaces an older applied version with the current one and rebuilds the web UI (it needs `vendor/job-tracker/node_modules`, pnpm and Node, and changes nothing if they are missing).
 
+### Ready to submit
+
+The `to_apply` column is labeled **Ready to submit**. It holds prepared-but-unsubmitted applications. A card shows **Ready** when there is no blocker, or **Blocked** with the blocker text. The drawer `PrepPanel` shows the CV path, apply URL, prepared date, and blocker. Record that state with:
+
+```sh
+python3 tools/job_agent.py prepared JOB_ID --cv outputs/applications/JOB_ID/CV.pdf --apply-url 'https://example.test/apply'
+python3 tools/job_agent.py prepared JOB_ID --cv outputs/applications/JOB_ID/CV.pdf --apply-url 'https://example.test/apply' --blocker 'Need salary expectation'
+```
+
+This sets `to_apply` and stores `prep_cv_path`, `apply_url`, `prep_blocker`, and `prep_date` in `jobs.meta`. Nothing is submitted.
+
+### Reply to agent
+
+When a job has a blocker or an open agent request, the drawer shows `ReplyToAgentPanel`. The user types an answer, optionally checks **Also approve submitting once answers are filled**, and sends it. The dashboard posts `POST /job-search/jobs/{job_id}/respond`, writes a note, stores the reply in `jobs.meta`, and queues an `answer_blocker` request. A confirmation dialog reports success or failure. The card shows a **Reply queued** badge while that request is pending. A duplicate identical pending reply is refused with HTTP 409. Approving submit in the reply still does not submit by itself: the agent must follow `WORKFLOW.md`.
+
+### Sync status
+
+`GET /job-search/sync-status` reads `05_tracker/agent-data/state/last-sync.json` when a sync routine has written it. `SyncStatusChip` in the header shows when the board last synced and warns when that time is missing or more than 8 hours old. Treat agent badges as current only when the chip is not stale; a stale chip means the queue view may lag behind the bots.
+
+### Connections and referrals
+
+Company connections live in `jobs.meta.connections`. There is no SQLite schema change. Cards show `N connections`, or a green **Referred** badge when any connection has status `referred`. The drawer **Connections & referrals** section lists each person, with an inline status dropdown (`Potential intro`, `Asked`, `Referred`, `Connected`) and a **+ Add connection** form. The API is `POST`/`PATCH`/`DELETE /job-search/jobs/{job_id}/connections`. The same records are managed from the CLI:
+
+```sh
+python3 tools/job_agent.py connection JOB_ID --list
+python3 tools/job_agent.py connection JOB_ID --name 'Alex Example' --role 'Engineer' --relationship 'Former colleague' --source LinkedIn --status potential_intro
+python3 tools/job_agent.py connection JOB_ID --id CONNECTION_ID --status referred
+python3 tools/job_agent.py connection JOB_ID --id CONNECTION_ID --delete
+```
+
+Use a real contact only after the user recorded that person. Do not invent names.
+
 ### Bot request queue (default)
 
-Where the buttons go is set by `FIND_JOB_OS_HANDOFF`, else `dashboard_handoff` in `preferences.json` (`bots`, `codex` or `auto`; auto uses Codex only when its CLI is found). The default is `bots`: **Find jobs**, **Tailor CV + cover letter** and **Apply with agent** append one JSON line to `05_tracker/agent-data/bot-requests.jsonl` and answer "queued for your bots". Each line has `id`, `created_at` (UTC), `action` (`find_jobs`, `prepare_cv`, `apply`, or `message`), the job id/title/company/URL at request time, `requested_by` (`dashboard` or `telegram`), `status` and `instructions`; apply lines add the selected CV's `cv_document_id`, `cv_path` and `cv_sha256`. Only one apply request per job can be pending or claimed. Nothing here submits anything: an apply line is a request that a bot must still verify and carry out per `WORKFLOW.md`.
+Where the buttons go is set by `FIND_JOB_OS_HANDOFF`, else `dashboard_handoff` in `preferences.json` (`bots`, `codex` or `auto`; auto uses Codex only when its CLI is found). The default is `bots`: **Find jobs**, **Tailor CV + cover letter**, **Apply with agent**, and **Reply to agent** append one JSON line to `05_tracker/agent-data/bot-requests.jsonl`. Each line has `id`, `created_at` (UTC), `action` (`find_jobs`, `prepare_cv`, `apply`, `message`, or `answer_blocker`), the job id/title/company/URL at request time, `requested_by` (`dashboard` or `telegram`), `status` and `instructions`; apply lines add the selected CV's `cv_document_id`, `cv_path` and `cv_sha256`. Only one open request of the same action can be pending or claimed for a job (`find_jobs` is global). Nothing here submits anything: an apply line is a request that a bot must still verify and carry out per `WORKFLOW.md`.
 
 Bots work the queue with `python3 tools/bot_requests.py list --pending` and `python3 tools/bot_requests.py mark ID claimed|done|failed --note '...'` (claim before starting; `done`/`failed` are final). Writers share `bot-requests.lock`, and `mark` rewrites the file atomically, so do not edit it by hand while the dashboard runs.
 
-The board tracks New, Seen, To apply, Applied, In process, and Offered, with terminal outcomes and a timeline for each job. Each card shows the agent's fit rating out of 10, or a dash until the job is assessed. A CV document record stores its local path and SHA-256 hash. Job Tracker does not upload binary CV attachments to employers.
+The board tracks New, Seen, Ready to submit, Applied, In process, and Offered, with terminal outcomes and a timeline for each job. Each card shows the agent's fit rating out of 10, or a dash until the job is assessed. A CV document record stores its local path and SHA-256 hash. Job Tracker does not upload binary CV attachments to employers.
 
 ## Adapter commands
 
@@ -38,6 +72,8 @@ python3 tools/job_agent.py backfill-scores --dry-run
 python3 tools/cv_pdf.py outputs/applications/JOB_ID/CV.docx    # writes the verified CV.pdf beside it
 python3 tools/job_agent.py attach-cv JOB_ID outputs/applications/JOB_ID/CV.pdf
 python3 tools/job_agent.py attach-cover-letter JOB_ID outputs/applications/JOB_ID/Cover_Letter.pdf
+python3 tools/job_agent.py prepared JOB_ID --cv outputs/applications/JOB_ID/CV.pdf --apply-url 'https://example.test/apply'
+python3 tools/job_agent.py connection JOB_ID --list
 python3 tools/job_agent.py status JOB_ID applied --evidence 'Observed submission confirmation on employer site, date and URL'
 python3 tools/job_agent.py status JOB_ID applied --date YYYY-MM-DD --cv outputs/applications/JOB_ID/CV.pdf --evidence 'Confirmation seen, date and URL'
 python3 tools/job_agent.py status JOB_ID rejected --date YYYY-MM-DD --evidence 'Rejection email from employer, sender and subject'

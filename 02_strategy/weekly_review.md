@@ -27,6 +27,16 @@ Run this once a week using the tracker. Keep it to 30 minutes.
 - Which requirement repeatedly appears without matching evidence?
 - What did interviewers respond to positively or challenge?
 
+## Learning review
+
+Keep this to a few bullets. The point is to remember what the week taught, not to rewrite the whole search.
+
+- Which application questions came up more than once? Save confirmed answers in [`01_profile/application_qa.md`](../01_profile/application_qa.md).
+- Which **Ready to submit** jobs stayed blocked, and what answer or document would unblock them?
+- Which connections moved from `Potential intro` or `Asked` to `Referred` or `Connected`?
+- Which agent requests failed or waited on you, and what should change in the next run?
+- Did the dashboard sync stay current (last sync within 8 hours), or were badges and statuses stale?
+
 ## Choose one change
 
 Pick one experiment for next week:

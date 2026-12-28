@@ -137,8 +137,8 @@ class QueueTests(unittest.TestCase):
         # Same shape the patched server appends (see vendor test_find_job_os_actions.py).
         server_line = {"id": "11111111-2222-3333-4444-555555555555", "created_at": "2026-10-07T09:00:00+00:00",
                        "action": "apply", "job_id": "c9639ab218e54c1d87ea16283c33482d",
-                       "job_title": "Forward Deployed Engineer", "job_company": "Example Corp",
-                       "job_url": "https://job-boards.greenhouse.io/example/jobs/123",
+                       "job_title": "Forward Deployed Engineer, Remote", "job_company": "Example Co",
+                       "job_url": "https://job-boards.greenhouse.io/exampleco/jobs/1234567",
                        "requested_by": "dashboard", "status": "pending", "instructions": "...",
                        "cv_document_id": 77, "cv_path": "/x/CV.pdf", "cv_sha256": "b" * 64}
         self.data.mkdir(parents=True)

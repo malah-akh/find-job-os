@@ -26,6 +26,23 @@ Score a role before investing time. Apply or pursue outreach at 7/10 or higher u
 
 ### LinkedIn
 
+Record the current session here. Update this block when the owner signs in, when the session expires, or when the owner declines LinkedIn access.
+
+- LinkedIn session available: unknown / yes / no
+- Last checked:
+- Last applied Find Job OS upgrade entry: none / YYYY-MM-DD
+- Notes: the owner signs in once in the bot's computer browser. That one session is shared by every bot on that computer. If it expires, ask the owner to sign in again. Do not store a password here. After an upgrade from `docs/UPGRADING.md`, set the last applied entry date to the newest changelog date that was applied.
+
+When a session is available, Job Scout may use the signed-in browser to:
+
+- Search LinkedIn Jobs with logged-in filters such as date posted, remote, and **In your network**.
+- Check 1st- and 2nd-degree connections at each target company for possible referrals.
+- Read the owner's profile to seed `01_profile/current_facts.md` and flag mismatches between the CV and LinkedIn.
+
+LinkedIn use is read-only. Never post, message, connect, endorse, or apply without the owner's explicit approval.
+
+Also:
+
 - Fill job preferences with exact titles, locations, workplace types, and employment types.
 - Update headline, About, experience, skills, and location before relying on recommendations.
 - Create separate alerts for each meaningful title/location combination.

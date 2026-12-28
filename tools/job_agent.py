@@ -59,7 +59,7 @@ def backfill_fit_scores(dry_run=False):
 
 
 def api(path, data=None, method=None):
-    req = Request(BASE + path, data=None if data is None else json.dumps(data).encode(),
+    req = Request(path if path.startswith("http") else BASE + path, data=None if data is None else json.dumps(data).encode(),
                   headers={"Content-Type": "application/json"}, method=method)
     with urlopen(req, timeout=20) as res:
         body = res.read()
@@ -210,6 +210,116 @@ def status_payload(job_id, status, evidence, ts=None, cv=None):
     return payload
 
 
+
+PREP_KEYS = ("prep_cv_path", "apply_url", "prep_blocker", "prep_date")
+
+
+def prep_date(value):
+    """Prep date as YYYY-MM-DD; defaults to today (local date)."""
+    value = (value or "").strip()
+    if not value:
+        return datetime.now().date().isoformat()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError("--date must be YYYY-MM-DD")
+    datetime.strptime(value, "%Y-%m-%d")
+    return value
+
+
+def mark_prepared(job_id, cv, apply_url, blocker="", date=None):
+    """Record a fully prepared but not yet submitted application as Ready to submit.
+
+    Sets status to_apply (a correction when the job is already past to_apply or
+    closed out), stores prep_cv_path / apply_url / prep_blocker / prep_date in
+    jobs.meta, and adds a note. Nothing is submitted.
+    """
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id or ""):
+        raise ValueError("Use the full 32-character job id")
+    cv_path = Path(cv).expanduser()
+    if not cv_path.is_absolute():
+        cv_path = (Path.cwd() / cv_path).resolve()
+    if not cv_path.is_file():
+        raise ValueError(f"CV file not found: {cv_path}")
+    if cv_path.suffix.lower() != ".pdf":
+        raise ValueError("Use the tailored CV PDF")
+    url = (apply_url or "").strip()
+    if urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname:
+        raise ValueError("--apply-url must be an http(s) URL")
+    blocker = (blocker or "").strip()
+    day = prep_date(date)
+
+    detail = api("/jobs/" + job_id)
+    current = detail["status"]
+    summary = f"Prepared, not submitted: CV {cv_path}; apply at {url}"
+    summary += f"; blocker: {blocker}" if blocker else "; no blocker, ready to submit"
+    summary += f" (prepared {day})"
+
+    if current != "to_apply":
+        rank = {"new": 0, "seen": 1, "to_apply": 2}
+        if current in rank:
+            state = api("/events", {"job_id": job_id, "events": [
+                {"event": "to_apply", "meta": {"source": "codex", "note": summary}}]})
+        else:
+            state = api("/jobs/" + job_id + "/corrections", {"status": "to_apply", "reason": summary})
+        if state.get("status") != "to_apply":
+            raise ValueError(f"Status stayed {state.get('status')}; could not set to_apply")
+
+    fresh = api("/jobs/" + job_id)
+    meta = dict(fresh.get("meta") or {})
+    meta.update({
+        "prep_cv_path": str(cv_path),
+        "apply_url": url,
+        "prep_blocker": blocker,
+        "prep_date": day,
+    })
+    api("/jobs/" + job_id, {"meta": meta}, "PATCH")
+    api("/events", {"job_id": job_id, "events": [
+        {"event": "note", "meta": {"title": "Prepared, not submitted", "note": summary}}]})
+    final = api("/jobs/" + job_id)
+    return {
+        "job_id": job_id,
+        "company": final.get("company"),
+        "title": final.get("title"),
+        "previous_status": current,
+        "status": final.get("status"),
+        "prep": {k: (final.get("meta") or {}).get(k) for k in PREP_KEYS},
+    }
+
+
+
+CONNECTION_STATUSES = ("potential_intro", "asked", "referred", "connected")
+CONNECTION_SOURCES = ("LinkedIn", "Gmail", "Contacts", "Memory", "Dashboard", "Other")
+
+
+def manage_connection(args):
+    """Add, update, remove or list connections stored in jobs.meta.connections via the dashboard API."""
+    job_id = args.job_id
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id or ""):
+        raise ValueError("Use the full 32-character job id")
+    base = "http://127.0.0.1:3456/job-search/jobs/" + job_id + "/connections"
+    if args.list:
+        detail = api("/jobs/" + job_id)
+        conns = (detail.get("meta") or {}).get("connections") or []
+        return {"job_id": job_id, "company": detail.get("company"), "connections": conns}
+    if args.delete:
+        if not args.conn_id:
+            raise ValueError("--delete needs --id <connection id>")
+        return api(base + "/" + args.conn_id, None, "DELETE")
+    fields = {}
+    for key in ("name", "role", "relationship", "source", "url", "status", "notes"):
+        value = getattr(args, key)
+        if value is not None:
+            fields[key] = value
+    if args.conn_id:
+        if not fields:
+            raise ValueError("Nothing to update; pass at least one field")
+        return api(base + "/" + args.conn_id, fields, "PATCH")
+    if not (args.name or "").strip():
+        raise ValueError("Adding a connection needs --name")
+    fields.setdefault("source", "Other")
+    fields.setdefault("status", "potential_intro")
+    return api(base, fields, "POST")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -228,6 +338,24 @@ def main():
     p = sub.add_parser("correct"); p.add_argument("job_id")
     p.add_argument("status", choices=["new", "seen", "to_apply", "applied", "in_process", "offered", "skipped", "closed", "withdrawn", "rejected", "ghosted"])
     p.add_argument("--reason", required=True)
+    p = sub.add_parser("prepared", help="mark a prepared-but-not-submitted application as Ready to submit (to_apply)")
+    p.add_argument("job_id", help="full 32-character job id")
+    p.add_argument("--cv", required=True, help="path of the tailored CV PDF")
+    p.add_argument("--apply-url", required=True, help="URL of the application form")
+    p.add_argument("--blocker", default="", help="what stops submission; omit when ready")
+    p.add_argument("--date", help="prep date YYYY-MM-DD (default: today)")
+    p = sub.add_parser("connection", help="add, update, remove or list company connections/referrals on a job")
+    p.add_argument("job_id", help="full 32-character job id")
+    p.add_argument("--name", help="contact name, or a description if not yet identified")
+    p.add_argument("--role", help="title/role at the company")
+    p.add_argument("--relationship", help="how the user knows them, e.g. Former colleague")
+    p.add_argument("--source", choices=CONNECTION_SOURCES, help="where the connection was found")
+    p.add_argument("--url", help="LinkedIn profile URL or mailto: address")
+    p.add_argument("--status", choices=CONNECTION_STATUSES, help="potential_intro, asked, referred or connected")
+    p.add_argument("--notes", help="extra context")
+    p.add_argument("--id", dest="conn_id", help="existing connection id to update or delete")
+    p.add_argument("--delete", action="store_true", help="delete the connection given by --id")
+    p.add_argument("--list", action="store_true", help="list the job's connections")
     p = sub.add_parser("attach-cv", help="record the CV PDF (a DOCX is exported to PDF first)")
     p.add_argument("job_id"); p.add_argument("file")
     p = sub.add_parser("attach-cover-letter", help="record the cover letter PDF (a DOCX is exported to PDF first)")
@@ -261,6 +389,10 @@ def main():
             if not args.reason.strip():
                 raise ValueError("A correction needs a reason")
             result = api("/jobs/" + args.job_id + "/corrections", {"status": args.status, "reason": args.reason})
+        elif args.command == "prepared":
+            result = mark_prepared(args.job_id, args.cv, args.apply_url, args.blocker, args.date)
+        elif args.command == "connection":
+            result = manage_connection(args)
         elif args.command == "note":
             result = api("/events", {"job_id": args.job_id, "events": [{"event": "note", "meta": {"title": "Agent review", "note": args.text}}]})
             score = fit_score_from_note(args.text)
