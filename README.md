@@ -51,6 +51,10 @@ python3 tools/dashboard.py start
 
 The first API install may compile libsql, download its Rust toolchain into the build cache, and take several minutes. No browser extension is needed.
 
+**Always start the dashboard with `python3 tools/dashboard.py start` from the find-job-os folder.** Starting the job-tracker app directly runs the plain upstream app without the find-job-os features: the prep panel, blockers and Reply to agent, Apply with agent buttons, and status badges. In that plain app, `tracker_agent_status` then shows as a raw custom field.
+
+Existing installs: pull the latest find-job-os, then run `python3 tools/dashboard.py start` from the find-job-os folder to re-apply the local patch and rebuild.
+
 ### After start
 
 1. Open http://127.0.0.1:3456/?sort=fit_highest.

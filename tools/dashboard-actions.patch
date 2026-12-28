@@ -1,5 +1,49 @@
+diff --git a/apps/api/app/core/enums.py b/apps/api/app/core/enums.py
+index 573bb82..9bfd45e 100644
+--- a/apps/api/app/core/enums.py
++++ b/apps/api/app/core/enums.py
+@@ -15,6 +15,7 @@ class Status(StrEnum):
+     # Active funnel — genuinely sequential.
+     NEW = "new"
+     SEEN = "seen"
++    IN_PREP = "in_prep"
+     TO_APPLY = "to_apply"
+     APPLIED = "applied"
+     IN_PROCESS = "in_process"
+@@ -45,10 +46,11 @@ def is_terminal(status: str) -> bool:
+ _ACTIVE_ORDER: dict[str, int] = {
+     Status.NEW.value: 0,
+     Status.SEEN.value: 1,
+-    Status.TO_APPLY.value: 2,
+-    Status.APPLIED.value: 3,
+-    Status.IN_PROCESS.value: 4,
+-    Status.OFFERED.value: 5,
++    Status.IN_PREP.value: 2,
++    Status.TO_APPLY.value: 3,
++    Status.APPLIED.value: 4,
++    Status.IN_PROCESS.value: 5,
++    Status.OFFERED.value: 6,
+ }
+ 
+ 
+@@ -87,6 +89,7 @@ MERGE_IMPORTANCE: dict[str, int] = {
+     Status.SEEN.value: 1,
+     Status.SKIPPED.value: 2,
+     Status.CLOSED.value: 3,
++    Status.IN_PREP.value: 4,
+     Status.TO_APPLY.value: 4,
+     Status.APPLIED.value: 5,
+     Status.REJECTED.value: 5,
+@@ -102,6 +105,7 @@ class Event(StrEnum):
+     # Funnel-status events — each sets the matching status. `seen` is the (once,
+     # monotonic) funnel entry; `new` has no event.
+     SEEN = "seen"
++    IN_PREP = "in_prep"
+     TO_APPLY = "to_apply"
+     APPLIED = "applied"
+     IN_PROCESS = "in_process"
 diff --git a/apps/api/app/main.py b/apps/api/app/main.py
-index 0481714..40330d3 100644
+index 0481714..5715849 100644
 --- a/apps/api/app/main.py
 +++ b/apps/api/app/main.py
 @@ -1,20 +1,34 @@
@@ -557,7 +601,7 @@ index 0481714..40330d3 100644
 +    """Queue CV and cover letter preparation for one tracked job without applying."""
 +    _check_origin(request)
 +    job = JobService(conn).get_detail(body.job_id)
-+    if job.status not in ("new", "seen", "to_apply"):
++    if job.status not in ("new", "seen", "in_prep", "to_apply"):
 +        raise HTTPException(status_code=409, detail="This job is not available for CV preparation")
 +    if not _primary_url(job):
 +        raise HTTPException(status_code=400, detail="This job needs a source URL")
@@ -595,7 +639,7 @@ index 0481714..40330d3 100644
 +    This endpoint never submits anything itself."""
 +    _check_origin(request)
 +    job = JobService(conn).get_detail(body.job_id)
-+    if job.status not in ("new", "seen", "to_apply"):
++    if job.status not in ("new", "seen", "in_prep", "to_apply"):
 +        raise HTTPException(
 +            status_code=409, detail="This job is not available for a new application request"
 +        )
@@ -1245,9 +1289,9 @@ index 0000000..1378655
 +        thread.start()
 +    for thread in threads:
 +        thread.join()
-+    assert results.count(202) == 1 and results.count(409) == 7
++    assert results == [202] * 8
 +    records = _queue(workspace)
-+    assert len(records) == 1 and records[0]["action"] == "find_jobs"
++    assert len(records) == 8 and len({r["id"] for r in records}) == 8
 +
 +
 +# --- Prepared document previews (PDF pages and DOCX rendered to static HTML) ---
@@ -2230,7 +2274,7 @@ index d34dd19..823f4c2 100644
      </div>
    );
 diff --git a/apps/web/src/components/JobCard.tsx b/apps/web/src/components/JobCard.tsx
-index 17e9778..5ed3277 100644
+index 17e9778..0daedbf 100644
 --- a/apps/web/src/components/JobCard.tsx
 +++ b/apps/web/src/components/JobCard.tsx
 @@ -6,6 +6,8 @@ import { STATUS_LABEL, flagEvent, isTerminal, pickableMoves } from "@job-tracker
@@ -2311,7 +2355,7 @@ index 17e9778..5ed3277 100644
 +        ))}
 +      </div>
 +
-+      {job.status === "to_apply" &&
++      {(job.status === "to_apply" || job.status === "in_prep") &&
 +        (() => {
 +          const raw = job.meta?.prep_blocker;
 +          const blocker = typeof raw === "string" ? raw.trim() : "";
@@ -3328,10 +3372,10 @@ index 0000000..74dab90
 +}
 diff --git a/apps/web/src/components/ScoringView.tsx b/apps/web/src/components/ScoringView.tsx
 new file mode 100644
-index 0000000..6f6d39b
+index 0000000..57940be
 --- /dev/null
 +++ b/apps/web/src/components/ScoringView.tsx
-@@ -0,0 +1,1231 @@
+@@ -0,0 +1,1232 @@
 +import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 +import { useQuery } from "@tanstack/react-query";
 +import {
@@ -3873,6 +3917,7 @@ index 0000000..6f6d39b
 +const STATUS_ORDER = [
 +  "new",
 +  "seen",
++  "in_prep",
 +  "to_apply",
 +  "applied",
 +  "in_process",
@@ -5140,7 +5185,7 @@ index 9e2c4fb..482593f 100644
 +  });
 +});
 diff --git a/apps/web/src/components/detail/DetailDrawer.tsx b/apps/web/src/components/detail/DetailDrawer.tsx
-index 6937357..2ac9e8e 100644
+index 6937357..57b304d 100644
 --- a/apps/web/src/components/detail/DetailDrawer.tsx
 +++ b/apps/web/src/components/detail/DetailDrawer.tsx
 @@ -17,6 +17,18 @@ import {
@@ -5342,7 +5387,7 @@ index 6937357..2ac9e8e 100644
 +              )}
 +              <div className="jd-actions">
 +                <ListingLinks job={job} />
-+                {["new", "seen", "to_apply"].includes(job.status) &&
++                {["new", "seen", "in_prep", "to_apply"].includes(job.status) &&
 +                  !cvStarting &&
 +                  !submitStarting &&
 +                  (cvOpen ? (
@@ -5370,7 +5415,7 @@ index 6937357..2ac9e8e 100644
 +                      </button>
 +                    )
 +                  ))}
-+                {["new", "seen", "to_apply"].includes(job.status) &&
++                {["new", "seen", "in_prep", "to_apply"].includes(job.status) &&
 +                  !submitStarting &&
 +                  !cvStarting &&
 +                  applyOpen && (
@@ -5387,7 +5432,7 @@ index 6937357..2ac9e8e 100644
 +                      </button>
 +                    </span>
 +                  )}
-+                {["new", "seen", "to_apply"].includes(job.status) &&
++                {["new", "seen", "in_prep", "to_apply"].includes(job.status) &&
 +                  !submitQueued &&
 +                  !submitStarting &&
 +                  !cvQueued &&
@@ -5573,10 +5618,10 @@ index 5982ac3..89a9f96 100644
                <ExpandableText
 diff --git a/apps/web/src/components/detail/PrepPanel.tsx b/apps/web/src/components/detail/PrepPanel.tsx
 new file mode 100644
-index 0000000..60c8a53
+index 0000000..d6db211
 --- /dev/null
 +++ b/apps/web/src/components/detail/PrepPanel.tsx
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,116 @@
 +import { useState } from "react";
 +import { Copy, ExternalLink } from "lucide-react";
 +import { toast } from "../../lib/toast";
@@ -5602,7 +5647,8 @@ index 0000000..60c8a53
 +  const staleBlocker = REPLY_SETTLED.has(status);
 +  const blocker = staleBlocker ? "" : text(meta, "prep_blocker");
 +  const prepDate = text(meta, "prep_date");
-+  if (status !== "to_apply" && !cvPath && !applyUrl && !blocker && !prepDate) return null;
++  const inPrep = status === "in_prep";
++  if (status !== "to_apply" && status !== "in_prep" && !cvPath && !applyUrl && !blocker && !prepDate) return null;
 +
 +  const copyPath = async () => {
 +    try {
@@ -5618,12 +5664,20 @@ index 0000000..60c8a53
 +
 +  return (
 +    <section
-+      aria-label="Ready to submit details"
-+      className="rounded-lg border border-teal-500/30 bg-teal-500/5 p-3"
++      aria-label={inPrep ? "In prep details" : "Ready to submit details"}
++      className={
++        "rounded-lg border p-3 " +
++        (inPrep ? "border-orange-500/30 bg-orange-500/5" : "border-teal-500/30 bg-teal-500/5")
++      }
 +    >
 +      <div className="mb-2 flex items-center justify-between gap-2">
-+        <h3 className="text-xs font-semibold uppercase tracking-wide text-teal-700 dark:text-teal-300">
-+          Ready to submit
++        <h3
++          className={
++            "text-xs font-semibold uppercase tracking-wide " +
++            (inPrep ? "text-orange-700 dark:text-orange-300" : "text-teal-700 dark:text-teal-300")
++          }
++        >
++          {inPrep ? "In prep" : "Ready to submit"}
 +        </h3>
 +        {blocker ? (
 +          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-micro font-medium text-amber-700 dark:text-amber-300">
@@ -6479,22 +6533,114 @@ index 79ba6f7..a5a345d 100644
 +## find-job-os document preview
 +
 +A CV or cover letter recorded as `File: <path>` plus `SHA256: <hex>` gets a Preview button when the file is a PDF or DOCX anywhere under the workspace's `outputs/` folder. PDFs render as page images (poppler `pdfinfo`/`pdftoppm`). DOCX files are converted once to static HTML (macOS `textutil`, else LibreOffice `soffice`; override with `TEXTUTIL_BIN`/`SOFFICE_BIN`), cached by SHA-256 in the file's `.dashboard-preview/` folder, and shown in a fully sandboxed frame with a strict content security policy, next to a link to download the original. A file that changed since it was recorded, or that resolves outside `outputs/`, is not shown.
+diff --git a/packages/shared/src/api/schema.ts b/packages/shared/src/api/schema.ts
+index 8d14fb1..12f3b1d 100644
+--- a/packages/shared/src/api/schema.ts
++++ b/packages/shared/src/api/schema.ts
+@@ -618,7 +618,7 @@ export interface components {
+          * Event
+          * @enum {string}
+          */
+-        "Event-Input": "created" | "seen" | "to_apply" | "applied" | "in_process" | "offered" | "skipped" | "withdrawn" | "rejected" | "closed" | "ghosted" | "hidden" | "unhidden" | "starred" | "unstarred" | "note";
++        "Event-Input": "created" | "seen" | "in_prep" | "to_apply" | "applied" | "in_process" | "offered" | "skipped" | "withdrawn" | "rejected" | "closed" | "ghosted" | "hidden" | "unhidden" | "starred" | "unstarred" | "note";
+         /** Event */
+         "Event-Output": {
+             /** Event */
+@@ -1084,7 +1084,7 @@ export interface components {
+          * Status
+          * @enum {string}
+          */
+-        Status: "new" | "seen" | "to_apply" | "applied" | "in_process" | "offered" | "skipped" | "closed" | "withdrawn" | "rejected" | "ghosted";
++        Status: "new" | "seen" | "in_prep" | "to_apply" | "applied" | "in_process" | "offered" | "skipped" | "closed" | "withdrawn" | "rejected" | "ghosted";
+         /** ValidationError */
+         ValidationError: {
+             /** Context */
+diff --git a/packages/shared/src/funnel/funnel.contract.json b/packages/shared/src/funnel/funnel.contract.json
+index 1e25041..a1bbe3b 100644
+--- a/packages/shared/src/funnel/funnel.contract.json
++++ b/packages/shared/src/funnel/funnel.contract.json
+@@ -2,6 +2,7 @@
+   "statuses": [
+     "new",
+     "seen",
++    "in_prep",
+     "to_apply",
+     "applied",
+     "in_process",
+@@ -15,6 +16,7 @@
+   "active": [
+     "new",
+     "seen",
++    "in_prep",
+     "to_apply",
+     "applied",
+     "in_process",
+@@ -30,6 +32,7 @@
+   "forwardMoves": {
+     "new": [
+       "seen",
++      "in_prep",
+       "to_apply",
+       "applied",
+       "in_process",
+@@ -40,6 +43,17 @@
+       "rejected"
+     ],
+     "seen": [
++      "in_prep",
++      "to_apply",
++      "applied",
++      "in_process",
++      "offered",
++      "skipped",
++      "closed",
++      "withdrawn",
++      "rejected"
++    ],
++    "in_prep": [
+       "to_apply",
+       "applied",
+       "in_process",
 diff --git a/packages/shared/src/funnel/index.ts b/packages/shared/src/funnel/index.ts
-index 5e64a4c..df4676c 100644
+index 5e64a4c..fa50043 100644
 --- a/packages/shared/src/funnel/index.ts
 +++ b/packages/shared/src/funnel/index.ts
-@@ -82,7 +82,7 @@ export function isDroppable(status: string): status is FunnelEvent {
+@@ -5,6 +5,7 @@
+ export const ACTIVE_STATUSES = [
+   "new",
+   "seen",
++  "in_prep",
+   "to_apply",
+   "applied",
+   "in_process",
+@@ -73,7 +74,7 @@ export function isBackwardMove(current: string, target: string): boolean {
+ }
+ 
+ // Dashboard drop targets. `new` has no incoming event; terminal outcomes use actions.
+-export const DROP_STATUSES = ["seen", "to_apply", "applied", "in_process", "offered"] as const;
++export const DROP_STATUSES = ["seen", "in_prep", "to_apply", "applied", "in_process", "offered"] as const;
+ 
+ export function isDroppable(status: string): status is FunnelEvent {
+   return (DROP_STATUSES as readonly string[]).includes(status);
+@@ -82,7 +83,8 @@ export function isDroppable(status: string): status is FunnelEvent {
  export const STATUS_LABEL: Record<Status, string> = {
    new: "New",
    seen: "Seen",
 -  to_apply: "To apply",
++  in_prep: "In prep",
 +  to_apply: "Ready to submit",
    applied: "Applied",
    in_process: "In process",
    offered: "Offered",
-@@ -103,9 +103,9 @@ export const STATUS_ACCENT: Record<Status, { dot: string; text: string; bg: stri
+@@ -102,10 +104,15 @@ export function labelOf(status: string): string {
+ export const STATUS_ACCENT: Record<Status, { dot: string; text: string; bg: string }> = {
    new: { dot: "bg-slate-400", text: "text-ink-soft", bg: "bg-slate-500/15" },
    seen: { dot: "bg-sky-400", text: "text-sky-700 dark:text-sky-300", bg: "bg-sky-500/15" },
++  in_prep: {
++    dot: "bg-orange-400",
++    text: "text-orange-700 dark:text-orange-300",
++    bg: "bg-orange-500/15",
++  },
    to_apply: {
 -    dot: "bg-indigo-400",
 -    text: "text-indigo-700 dark:text-indigo-300",
@@ -6505,3 +6651,12 @@ index 5e64a4c..df4676c 100644
    },
    applied: {
      dot: "bg-violet-400",
+@@ -157,7 +164,7 @@ export function isResolved(status: string): boolean {
+ }
+ 
+ // Extension dropdown vocabulary; other transitions have dedicated surfaces.
+-const SETTABLE: ReadonlySet<string> = new Set(["to_apply", "applied", "skipped"]);
++const SETTABLE: ReadonlySet<string> = new Set(["in_prep", "to_apply", "applied", "skipped"]);
+ 
+ // Keep pre-application decisions out of post-application pickers.
+ export function settableChoices(current: string): FunnelEvent[] {
