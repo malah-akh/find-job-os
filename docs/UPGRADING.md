@@ -29,6 +29,45 @@ Do not paste passwords, cookies, or profile exports into chat or into this repos
 
 Newest first. Each entry is one dated update an existing Job Master can apply.
 
+### 2026-12-28 — Local dashboard by default
+
+Existing Job Master bots that built a Canvas Page, or that have no dashboard, need this entry. Install the full local Find Job OS dashboard on the owner's own registered computer, not the bot's computer. Expect 10 to 15 minutes. Each command needs the owner's approval before it runs. Follow the README section **Install the dashboard** and [`agent/README.md`](../agent/README.md) **Build after install**. Keep the current upstream URL `https://github.com/Muatasim-Aswad/job-tracker` and the pinned revision in `agent/upstream.json`.
+
+**Skills**
+
+- Replace a Canvas Page dashboard, or a missing dashboard, with the local Find Job OS dashboard.
+- Run the install only on the owner's registered computer. Do not install it on the bot's computer.
+- Ask for approval before every command. Do not batch-run the install without a yes for each step.
+
+**Sub-bot instructions**
+
+- Job Master: offer this upgrade when the current setup uses a Canvas Page or has no dashboard. After the dashboard is running, hand ownership to Find Job OS Dev.
+- Find Job OS Dev: own the local dashboard after handoff. Keep it as the application-status source of truth at `http://127.0.0.1:3456/?sort=fit_highest`.
+- Job Scout and Application Prep: write jobs and application records through the local dashboard and `tools/job_agent.py`. Do not keep a separate Canvas Page tracker.
+
+**Canonical files**
+
+- Follow [`agent/README.md`](../agent/README.md) **Build after install** and the README **Install the dashboard** section.
+- Clone `find-job-os`, then clone the pinned Job Tracker from `https://github.com/Muatasim-Aswad/job-tracker` at the revision in `agent/upstream.json` into `vendor/job-tracker`.
+- Create the venv and run `uv sync`, then `pnpm install` and `pnpm run build:web`.
+- Start with `python3 tools/dashboard.py start`.
+- Import existing tracked jobs with `tools/job_agent.py`.
+- Record `Last applied Find Job OS upgrade entry` in `02_strategy/search_plan.md` after the owner approves the finished install.
+
+**Routines**
+
+1. Confirm the owner's registered computer and get approval to start.
+2. Clone Find Job OS onto that computer, with approval.
+3. Clone `https://github.com/Muatasim-Aswad/job-tracker.git` into `vendor/job-tracker` and check out the pinned revision from `agent/upstream.json`, with approval.
+4. Create `.runtime/venv`, install `uv`, and run `uv sync` for the dashboard API, with approval for each command.
+5. Run `pnpm install --frozen-lockfile --ignore-scripts` and `pnpm run build:web` in `vendor/job-tracker`, with approval for each command.
+6. Run `python3 tools/dashboard.py start`, with approval.
+7. Open `http://127.0.0.1:3456/?sort=fit_highest`.
+8. Import existing tracked jobs with `tools/job_agent.py`, with approval.
+9. Hand ownership to Find Job OS Dev.
+
+The first API install may take several minutes. If a command fails, stop and report the actual error; do not invent a second tracker.
+
 ### 2026-12-28 — LinkedIn onboarding (read-only session)
 
 Existing setups that never asked the owner to sign in to LinkedIn need this entry.
