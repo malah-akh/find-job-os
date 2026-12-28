@@ -51,7 +51,8 @@ Prioritize in this order:
 - `03_templates/` — job analysis, outreach, and interview templates.
 - `04_research/` — source notes on job-search best practices.
 - `05_tracker/` — the dashboard's local database and bot queue live in `05_tracker/agent-data/` (ignored by Git).
-- `agent/` — agent workflow, automations map, preferences, and the pinned upstream dashboard revision.
+- `agent/` — agent workflow, automations map, preferences, and the pinned dashboard revision from `https://github.com/malah-akh/job-tracker`.
+- `THIRD_PARTY_NOTICES.md` — original Job Tracker MIT license and attribution.
 - `tools/` — dashboard launcher, tracker adapter, bot request queue, PDF export, binary lookup, and the dashboard extension patch.
 - `tests/` — unit tests for the tools.
 - `outputs/applications/` — one folder per application pack (ignored by Git).
@@ -84,4 +85,4 @@ python3 -m unittest discover -s tests -v
 
 ## Credits
 
-The dashboard builds on [Job Tracker](https://github.com/Muatasim-Aswad/job-tracker) (MIT licensed), pinned in `agent/upstream.json`.
+The dashboard is based on Job Tracker by muatAsim (https://github.com/Muatasim-Aswad/job-tracker), MIT licensed. Find Job OS uses a fork at https://github.com/malah-akh/job-tracker. The pinned revision is in `agent/upstream.json`. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the original MIT license text.
