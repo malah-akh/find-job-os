@@ -1,30 +1,58 @@
-# Upgrading an older Job Master template
+# Upgrading an existing Job Master setup
 
-Imported bots are separate copies. They do not update automatically when this repository or the Job Master template changes. An older import keeps its original onboarding, including a setup that never asked the owner to sign in to LinkedIn.
+Imported bots are separate copies. They do not update automatically when this repository or the Job Master template changes.
 
-You can upgrade in either of these ways:
+Use this file for every later Find Job OS update, not only the first LinkedIn onboarding change.
 
-1. Send the message below to your existing Job Master.
-2. Re-import the latest Job Master template and run its first-run setup again.
+## Copy-paste upgrade prompt
 
-Re-importing creates a fresh set of bots. Keep any notes, CVs, or tracker data you still need before you replace an older setup.
-
-## Copy-paste upgrade message
-
-Send this to Job Master:
+Send this to your existing Job Master whenever you want to catch up:
 
 ```
-Please upgrade my job-search setup to the latest Find Job OS onboarding: ask me to sign in to LinkedIn once in your computer's browser (read-only use only), then read my LinkedIn profile, cross-check it with my CV and update current_facts.md, note the LinkedIn session status in search_plan.md, and update Job Scout's and Application Prep's instructions so they use the signed-in LinkedIn session for job searches and connection checks, never messaging, posting, connecting or applying without my approval.
+Check https://github.com/malah-akh/find-job-os/blob/main/docs/UPGRADING.md, compare it with what you've already applied (note the last applied entry date in 02_strategy/search_plan.md), show me the new updates, and apply them after I say yes. Keep everything read-only on LinkedIn and email, and never invent CV facts.
 ```
 
-## What the upgrade should do
+Job Master should:
 
-- Ask the owner to sign in once to LinkedIn in the bot's computer browser. That one session is shared by all bots on that computer.
-- Use LinkedIn read-only. Job Scout may run logged-in Jobs searches and filters (date posted, remote, **In your network**), check 1st- and 2nd-degree connections at each company for referrals, and read the owner's profile.
-- Seed `01_profile/current_facts.md` from the profile and flag CV vs LinkedIn mismatches.
-- Record whether a LinkedIn session is available in `02_strategy/search_plan.md`.
-- Update Job Scout and Application Prep so they use the signed-in session for searches and connection checks.
-- Never post, message, connect, endorse, or apply without the owner's explicit approval.
-- If the session expires, ask the owner to sign in again.
+1. Read this file from `main`.
+2. Read the last applied entry date in `02_strategy/search_plan.md`.
+3. Show only the changelog entries newer than that date.
+4. Wait for an explicit yes.
+5. Apply those entries: skills, sub-bot instructions, canonical files, and routines.
+6. Write the newest applied entry date back to `02_strategy/search_plan.md`.
+
+You can also re-import the latest Job Master template and run its first-run setup again. Re-importing creates a fresh set of bots. Keep any notes, CVs, or tracker data you still need before you replace an older setup.
 
 Do not paste passwords, cookies, or profile exports into chat or into this repository.
+
+## Changelog
+
+Newest first. Each entry is one dated update an existing Job Master can apply.
+
+### 2026-12-28 — LinkedIn onboarding (read-only session)
+
+Existing setups that never asked the owner to sign in to LinkedIn need this entry.
+
+**Skills**
+
+- Add or update a LinkedIn session skill: the owner signs in once in the bot computer's browser; every bot on that computer shares the session.
+- LinkedIn and email stay read-only. Never post, message, connect, endorse, apply, or send mail without explicit approval.
+- If the session expires, ask the owner to sign in again. Do not extract cookies or bypass a login challenge.
+
+**Sub-bot instructions**
+
+- Job Scout: when a session is available, use logged-in LinkedIn Jobs search and filters (date posted, remote, **In your network**); check 1st- and 2nd-degree connections at each company for referrals; read the owner's profile.
+- Application Prep: use the signed-in session only to read profile or posting facts needed for a pack. Do not message, connect, or apply on LinkedIn.
+- Job Master: during onboarding and upgrades, ask for the one-time LinkedIn sign-in and keep the read-only rule in every sub-bot.
+
+**Canonical files**
+
+- `01_profile/current_facts.md`: seed verified profile facts and flag CV vs LinkedIn mismatches. Never invent CV facts.
+- `02_strategy/search_plan.md`: record whether a LinkedIn session is available, the last check time, and `Last applied Find Job OS upgrade entry`.
+- `agent/WORKFLOW.md`, `agent/README.md`, `AGENTS.md`, and `README.md`: keep the LinkedIn onboarding and read-only rules aligned with this repository.
+
+**Routines**
+
+- First-run onboarding: include the LinkedIn sign-in step.
+- Scheduled Job Scout runs: use the shared session when `search_plan.md` says it is available; otherwise continue with public sources and ask the owner to sign in if logged-in search is required.
+- Session expiry: ask the owner to sign in again and update `search_plan.md`.

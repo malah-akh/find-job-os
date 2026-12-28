@@ -68,7 +68,13 @@ Prioritize in this order:
 
 ## Upgrading an older template
 
-Imported Job Master bots do not pick up later template changes on their own. See [`docs/UPGRADING.md`](docs/UPGRADING.md) for a copy-paste upgrade message, or re-import the latest template.
+Imported Job Master bots do not pick up later template changes on their own. Open [`docs/UPGRADING.md`](docs/UPGRADING.md), or send this prompt to Job Master:
+
+```
+Check https://github.com/malah-akh/find-job-os/blob/main/docs/UPGRADING.md, compare it with what you've already applied (note the last applied entry date in 02_strategy/search_plan.md), show me the new updates, and apply them after I say yes. Keep everything read-only on LinkedIn and email, and never invent CV facts.
+```
+
+You can also re-import the latest template.
 
 ## Tests
 

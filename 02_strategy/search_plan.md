@@ -30,7 +30,8 @@ Record the current session here. Update this block when the owner signs in, when
 
 - LinkedIn session available: unknown / yes / no
 - Last checked:
-- Notes: the owner signs in once in the bot's computer browser. That one session is shared by every bot on that computer. If it expires, ask the owner to sign in again. Do not store a password here.
+- Last applied Find Job OS upgrade entry: none / YYYY-MM-DD
+- Notes: the owner signs in once in the bot's computer browser. That one session is shared by every bot on that computer. If it expires, ask the owner to sign in again. Do not store a password here. After an upgrade from `docs/UPGRADING.md`, set the last applied entry date to the newest changelog date that was applied.
 
 When a session is available, Job Scout may use the signed-in browser to:
 
