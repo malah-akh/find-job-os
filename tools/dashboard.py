@@ -119,7 +119,8 @@ def prepare_dashboard_actions():
             raise RuntimeError("tools/dashboard-actions.patch is neither applied to nor cleanly "
                                "applicable to vendor/job-tracker, and no earlier version from "
                                "tools/dashboard-actions-history is applied; the checkout differs from "
-                               "the pinned revision in agent/upstream.json. Nothing was changed. "
+                               "the pinned revision in agent/upstream.json "
+                               "(https://github.com/malah-akh/job-tracker). Nothing was changed. "
                                "git said: " + (forward.stderr.strip() or "no details"))
     # Resolve the build tools before touching the checkout, so a missing tool cannot
     # leave a new patch applied with a stale web build.
@@ -251,7 +252,8 @@ def main():
         return 0
     python = APP / "apps/api/.venv/bin/python"
     if not python.exists() or not (APP / "apps/web/dist/index.html").is_file():
-        raise RuntimeError("Dashboard dependencies/build missing; see agent/README.md")
+        raise RuntimeError("Dashboard dependencies/build missing; clone https://github.com/malah-akh/job-tracker "
+                           "and follow agent/README.md")
     env = dict(os.environ)
     env.update({
         "JOB_TRACKER_PROFILE": "source",

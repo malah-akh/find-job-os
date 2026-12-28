@@ -1,6 +1,6 @@
 # Local job-search agent
 
-The dashboard reuses [Job Tracker](https://github.com/Muatasim-Aswad/job-tracker), MIT licensed, version 1.1.0. Its pinned revision is in `upstream.json`. The agent uses `WORKFLOW.md` and `preferences.json`; the dashboard is the persistent store and user interface. No additional AI API key is needed for this arrangement.
+The dashboard reuses the Find Job OS fork of Job Tracker at [https://github.com/malah-akh/job-tracker](https://github.com/malah-akh/job-tracker), MIT licensed, version 1.1.0. Its pinned revision is in `upstream.json`. The agent uses `WORKFLOW.md` and `preferences.json`; the dashboard is the persistent store and user interface. No additional AI API key is needed for this arrangement.
 
 Onboarding includes one LinkedIn sign-in in this computer's browser. All bots on the computer share that session. Job Scout uses it read-only for logged-in Jobs search, connection checks, and reading the owner's profile. Record whether the session is available in `02_strategy/search_plan.md`. If it expires, ask the owner to sign in again. Never post, message, connect, endorse, or apply without explicit approval. Older imported templates catch up through [`docs/UPGRADING.md`](../docs/UPGRADING.md): Job Master compares that changelog with the last applied entry date in `02_strategy/search_plan.md` and applies newer entries only after the owner says yes.
 
@@ -98,7 +98,7 @@ Personal runtime data, logs, and backups live in `05_tracker/agent-data/` and ar
 The upstream revision is pinned; `tools/dashboard-actions.patch` holds the local dashboard changes. Run everything from the workspace root.
 
 ```sh
-git clone https://github.com/Muatasim-Aswad/job-tracker.git vendor/job-tracker
+git clone https://github.com/malah-akh/job-tracker.git vendor/job-tracker
 git -C vendor/job-tracker checkout 0bb5e6df94eba615345039d717fc39bebc5a084e
 
 python3 -m venv .runtime/venv
@@ -116,3 +116,7 @@ The first API install may compile libsql, download its Rust toolchain into the b
 ## Validation
 
 Run `python3 -m unittest discover -s tests -v` for adapter guards. The dashboard's production frontend build, live API import, repeated import, persisted state after restart, and rendered board should be checked during setup. Upstream code changes would also require the upstream repository's full check script.
+
+## Credits
+
+The dashboard is based on Job Tracker by muatAsim (https://github.com/Muatasim-Aswad/job-tracker), MIT licensed. Find Job OS uses a fork at https://github.com/malah-akh/job-tracker.
