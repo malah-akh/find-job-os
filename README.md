@@ -10,12 +10,54 @@ It ships with a local job-tracker dashboard, a bot request queue, and a verified
 2. Copy [`agent/preferences.example.json`](agent/preferences.example.json) over `agent/preferences.json` if you want a fresh copy, then replace every `<placeholder>` with your own target titles, locations, salary floor, and timezone.
 3. Put your current resume, portfolio links, and useful past reviews in `materials/private/` (ignored by Git).
 4. Sign in once to LinkedIn in the bot's computer browser. That one session is shared by every bot on that computer. Job Scout uses it for logged-in LinkedIn Jobs search and filters (date posted, remote, **In your network**), 1st- and 2nd-degree connection checks at each company for referrals, and reading your profile to seed `01_profile/current_facts.md` and flag CV vs LinkedIn mismatches. LinkedIn use is read-only: never post, message, connect, endorse, or apply without your explicit approval. If the session expires, the bots ask you to sign in again. Record whether a LinkedIn session is available in [`02_strategy/search_plan.md`](02_strategy/search_plan.md).
-5. Build the dashboard once (see [`agent/README.md`](agent/README.md)), then start it with `python3 tools/dashboard.py start` and open http://127.0.0.1:3456. The dashboard is the agent's current source of truth.
+5. Install the dashboard on your own computer (see [Install the dashboard](#install-the-dashboard)), then open http://127.0.0.1:3456/?sort=fit_highest. The dashboard is the agent's current source of truth.
 6. Use [`03_templates/job_analysis.md`](03_templates/job_analysis.md) before each serious application.
 7. Save reusable form answers in [`01_profile/application_qa.md`](01_profile/application_qa.md) the first time a question appears, then reuse them.
 8. Run the weekly review in [`02_strategy/weekly_review.md`](02_strategy/weekly_review.md), then change the channel or message that is underperforming.
 
 If you imported the Job Master bot template, its first-run setup walks through these steps, including the LinkedIn sign-in, and creates the job-search bots, group chat, and dashboard for you. Imported bots are separate copies and do not update automatically. If you imported an older template version, follow [`docs/UPGRADING.md`](docs/UPGRADING.md).
+
+## Install the dashboard
+
+Run this on the owner's own registered computer, not the bot's computer. Each command needs the owner's approval before it runs. Expect 10 to 15 minutes. The same commands are in [`agent/README.md`](agent/README.md) under **Build after install**.
+
+### Prerequisites
+
+- Python 3.11 or newer, and git.
+- Node.js and pnpm, to build the dashboard web UI.
+- [uv](https://docs.astral.sh/uv/), to install the dashboard API's Python environment.
+- Optional: poppler (`pdfinfo`, `pdftoppm`, `pdftotext`) for PDF preview, and LibreOffice (`soffice`) for DOCX-to-PDF export and DOCX preview. On macOS, Microsoft Word can be used as a fallback converter.
+
+### Commands
+
+Clone Find Job OS if it is not already on this computer, then run everything from the workspace root. Clone the pinned Job Tracker from the current upstream URL in [`agent/upstream.json`](agent/upstream.json):
+
+```sh
+git clone https://github.com/malah-akh/find-job-os.git
+cd find-job-os
+
+git clone https://github.com/Muatasim-Aswad/job-tracker.git vendor/job-tracker
+git -C vendor/job-tracker checkout 0bb5e6df94eba615345039d717fc39bebc5a084e
+
+python3 -m venv .runtime/venv
+.runtime/venv/bin/python -m pip install uv
+export PATH="$PWD/.runtime/venv/bin:$PATH"
+UV_CACHE_DIR="$PWD/.runtime/uv-cache" UV_PYTHON_INSTALL_DIR="$PWD/.runtime/python" uv sync --directory vendor/job-tracker/apps/api --frozen
+
+(cd vendor/job-tracker && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build:web)
+
+python3 tools/dashboard.py start
+```
+
+The first API install may compile libsql, download its Rust toolchain into the build cache, and take several minutes. No browser extension is needed.
+
+### After start
+
+1. Open http://127.0.0.1:3456/?sort=fit_highest.
+2. Import existing tracked jobs with `python3 tools/job_agent.py import path/to/new_jobs.json`.
+3. Hand ownership of the running dashboard to Find Job OS Dev.
+
+If a command fails, stop and report the actual error. Do not create a second tracker.
 
 ## Dashboard capabilities
 
